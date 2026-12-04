@@ -6,22 +6,24 @@ on:
       scope:
         description: "Investigation scope"
         required: true
-        default: "identity"
+        default: "roster"
         type: choice
         options:
-          - identity
+          - roster
           - historical
+          - league_probe
 
 permissions:
   contents: read
 
 jobs:
-  phase2c-identity-investigation:
+  phase3-source-investigation:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     env:
-      SCOPE: ${{ inputs.scope }}
+      SCOPE: ${{ inputs.scope || 'roster' }}
+      PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Setup Python
@@ -33,7 +35,7 @@ jobs:
         run: |
           python -m pip install requests beautifulsoup4
 
-      - name: Investigate player identity
+      - name: Investigate data sources
         run: |
           python - <<'PY'
           import os
@@ -42,7 +44,7 @@ jobs:
           import unicodedata
           import requests
 
-          from collections import defaultdict
+          from collections import Counter, defaultdict
           from urllib.parse import urljoin, urlparse
           from bs4 import BeautifulSoup
 
@@ -51,19 +53,26 @@ jobs:
               "stat_disp/stat_disp.php"
           )
 
-          SCOPE = os.environ.get("SCOPE", "identity")
+          SCOPE = os.environ.get("SCOPE", "roster")
           REQUEST_INTERVAL = 5
-          MAX_REQUESTS = 8
+          MAX_REQUESTS = 4
 
           session = requests.Session()
           request_count = 0
+          results = []
+          failures = []
 
-          def normalize(text):
+          def normalize(value):
               return unicodedata.normalize(
-                  "NFKC", text
+                  "NFKC", value
               ).strip()
 
-          def get_page(url, params=None):
+          def compact(value):
+              return re.sub(
+                  r"\s+", "", normalize(value)
+              )
+
+          def get_page(params):
 
               global request_count
 
@@ -72,22 +81,20 @@ jobs:
                       "Request limit reached"
                   )
 
-              if request_count > 0:
+              if request_count:
                   time.sleep(REQUEST_INTERVAL)
 
               request_count += 1
 
               response = session.get(
-                  url,
+                  BASE_URL,
                   params=params,
                   timeout=30
               )
 
-              response.raise_for_status()
+              print("HTTP:", response.status_code)
 
-              response.encoding = (
-                  response.apparent_encoding
-              )
+              response.raise_for_status()
 
               if urlparse(response.url).hostname != (
                   "nf3.sakura.ne.jp"
@@ -96,26 +103,13 @@ jobs:
                       "Unexpected response host"
                   )
 
-              return response, BeautifulSoup(
+              response.encoding = (
+                  response.apparent_encoding
+              )
+
+              soup = BeautifulSoup(
                   response.text,
                   "html.parser"
-              )
-
-          def inspect_lineup(year, league, team):
-
-              print(
-                  f"\n=== LINEUP {year} {team} ==="
-              )
-
-              response, soup = get_page(
-                  BASE_URL,
-                  params={
-                      "leg": league,
-                      "mon": 0,
-                      "stvst": "all",
-                      "tm": team,
-                      "y": year,
-                  }
               )
 
               title = (
@@ -123,28 +117,45 @@ jobs:
                   if soup.title else ""
               )
 
-              print("HTTP:", response.status_code)
               print("Title:", title)
-              print("Cookie names:",
-                    sorted(session.cookies.keys()))
+
+              return response, soup, title
+
+          def validate_title(title, year, label):
 
               if str(year) not in title:
                   raise ValueError(
-                      "Unexpected year in title"
+                      "Unexpected year in page title"
                   )
 
-              labels = {
-                  "M": "ロッテ",
-                  "T": "阪神",
-              }
-
-              if labels[team] not in title:
+              if label not in title:
                   raise ValueError(
-                      "Unexpected team in title"
+                      "Unexpected team in page title"
                   )
+
+          def inspect_lineup(
+              year, league, team, label,
+              expected_games=None
+          ):
+
+              print(
+                  f"\n=== LINEUP {year} {team} ==="
+              )
+
+              response, soup, title = get_page({
+                  "leg": league,
+                  "mon": 0,
+                  "stvst": "all",
+                  "tm": team,
+                  "y": year,
+              })
+
+              validate_title(title, year, label)
 
               players = defaultdict(set)
+              counts = Counter()
               seen_games = set()
+
               games = 0
               records = 0
 
@@ -200,6 +211,8 @@ jobs:
                       seen_games.add(game_key)
                       games += 1
 
+                      game_refs = set()
+
                       for order, index in columns.items():
 
                           link = cells[index].find("a")
@@ -224,278 +237,421 @@ jobs:
                               response.url, href
                           )
 
-                          players[name].add(ref)
+                          path = urlparse(ref).path
+
+                          match = re.search(
+                              r"/([^/]+)/"
+                              r"(\d+)_stat\.htm$",
+                              path
+                          )
+
+                          if match:
+                              role = match.group(1)
+                              number = match.group(2)
+                          else:
+                              role = "UNKNOWN"
+                              number = "UNKNOWN"
+
+                          if ref in game_refs:
+                              raise ValueError(
+                                  "Duplicate player in game"
+                              )
+
+                          game_refs.add(ref)
+
+                          players[name].add(
+                              (role, number)
+                          )
+
+                          counts[order] += 1
                           records += 1
 
               print("Games:", games)
               print("Records:", records)
-              print("Unique names:", len(players))
+              print("Unique short names:", len(players))
 
-              if games == 0 or records != games * 9:
+              if games == 0:
                   raise ValueError(
-                      "Invalid lineup coverage"
+                      "No games found"
                   )
 
-              print("Lineup structure: PASS")
-
-              return players, games
-
-          def inspect_player(year, team, name, refs):
-
-              print(
-                  f"\n=== PLAYER {year} {team} {name} ==="
-              )
-
-              if not refs:
-                  print("PLAYER NOT FOUND")
-                  return None
-
-              if len(refs) != 1:
-                  print("AMBIGUOUS REFERENCES")
-                  return None
-
-              ref = next(iter(refs))
-
-              parsed = urlparse(ref)
-
-              if parsed.hostname != "nf3.sakura.ne.jp":
+              if records != games * 9:
                   raise ValueError(
-                      "Unexpected player link host"
+                      "Invalid record count"
                   )
 
-              print("Reference path:")
-              print(parsed.path)
+              for order in range(1, 10):
 
-              if parsed.query:
-                  print("Reference query:")
-                  print(parsed.query)
+                  if counts[order] != games:
+                      raise ValueError(
+                          f"Order mismatch: {order}"
+                      )
 
-              response, soup = get_page(ref)
+              if expected_games is not None:
 
-              title = (
-                  normalize(soup.title.get_text())
-                  if soup.title else ""
-              )
-
-              print("HTTP:", response.status_code)
-              print("Player page title:")
-              print(title)
-
-              print("Final path:")
-              print(urlparse(response.url).path)
-
-              print("Cookie names:",
-                    sorted(session.cookies.keys()))
-
-              print("=== HEADINGS ===")
-
-              headings = soup.find_all(
-                  ["h1", "h2", "h3", "h4", "caption"]
-              )
-
-              for heading in headings[:12]:
-
-                  value = normalize(
-                      heading.get_text(" ", strip=True)
+                  print(
+                      "Expected games:",
+                      expected_games
                   )
 
-                  if value:
-                      print(value[:160])
+                  if games != expected_games:
+                      raise ValueError(
+                          "Game coverage mismatch"
+                      )
 
-              print("=== PROFILE TEXT ===")
-
-              lines = [
-                  normalize(line)
-                  for line in soup.stripped_strings
-              ]
-
-              for line in lines[:35]:
-
-                  if line:
-                      print(line[:160])
-
-              print("=== NPB LINKS ===")
-
-              npb_links = set()
-
-              for link in soup.find_all("a", href=True):
-
-                  href = urljoin(
-                      response.url,
-                      link["href"]
-                  )
-
-                  host = urlparse(href).hostname or ""
-
-                  if (
-                      host == "npb.jp"
-                      or host.endswith(".npb.jp")
-                  ):
-                      npb_links.add(href)
-
-              if npb_links:
-
-                  for href in sorted(npb_links)[:5]:
-                      print(href)
-
-              else:
-                  print("No direct NPB link found")
+              print("Structural check: PASS")
 
               return {
                   "year": year,
                   "team": team,
-                  "name": name,
-                  "path": parsed.path,
-                  "title": title,
-                  "npb_links": sorted(npb_links)
+                  "games": games,
+                  "records": records,
+                  "players": players
               }
 
-          print("=== PHASE 2-C ===")
-          print("Scope:", SCOPE)
+          def inspect_roster():
 
-          results = []
-          historical = []
+              print("\n=== ROSTER 2010 M ===")
 
-          if SCOPE == "identity":
+              response, soup, title = get_page({
+                  "dk": 1,
+                  "dn": 1,
+                  "fp": 0,
+                  "leg": 1,
+                  "tm": "M",
+                  "y": 2010,
+              })
 
-              players, games = inspect_lineup(
-                  2010, 1, "M"
+              validate_title(
+                  title, 2010, "ロッテ"
               )
 
-              if games != 144:
+              roster = defaultdict(set)
+
+              print("Tables:", len(
+                  soup.find_all("table")
+              ))
+
+              for table in soup.find_all("table"):
+
+                  number_index = None
+                  name_index = None
+
+                  for row in table.find_all("tr"):
+
+                      cells = row.find_all(
+                          ["td", "th"],
+                          recursive=False
+                      )
+
+                      values = [
+                          normalize(
+                              c.get_text(" ", strip=True)
+                          )
+                          for c in cells
+                      ]
+
+                      headers = [
+                          compact(v) for v in values
+                      ]
+
+                      if (
+                          "背番" in headers
+                          and "名前" in headers
+                      ):
+
+                          number_index = headers.index(
+                              "背番"
+                          )
+
+                          name_index = headers.index(
+                              "名前"
+                          )
+
+                          print("Roster header found")
+
+                          continue
+
+                      if number_index is None:
+                          continue
+
+                      if len(values) <= max(
+                          number_index, name_index
+                      ):
+                          continue
+
+                      number = values[number_index]
+                      name = values[name_index]
+
+                      if not re.fullmatch(
+                          r"\d{1,3}", number
+                      ):
+                          continue
+
+                      if not name:
+                          continue
+
+                      roster[number].add(name)
+
+              print(
+                  "Roster numbers:",
+                  len(roster)
+              )
+
+              if not roster:
                   raise ValueError(
-                      "2010 regression check failed"
+                      "No roster records found"
                   )
 
-              for name in ["西岡", "今江", "井口"]:
+              print("\n=== ROSTER SAMPLES ===")
 
-                  result = inspect_player(
-                      2010,
-                      "M",
-                      name,
-                      players.get(name, set())
+              for number in ["1", "6", "7", "8", "9"]:
+
+                  print(
+                      number,
+                      sorted(roster.get(
+                          number, set()
+                      ))
                   )
 
-                  if result:
-                      results.append(result)
-
-              players, games = inspect_lineup(
-                  2009, 1, "M"
-              )
-
-              result = inspect_player(
-                  2009,
-                  "M",
-                  "西岡",
-                  players.get("西岡", set())
-              )
-
-              if result:
-                  results.append(result)
-
-              players, games = inspect_lineup(
-                  2013, 0, "T"
-              )
-
-              result = inspect_player(
-                  2013,
-                  "T",
-                  "西岡",
-                  players.get("西岡", set())
-              )
-
-              if result:
-                  results.append(result)
-
-          elif SCOPE == "historical":
-
-              expected_games = {
-                  2000: 135,
-                  2004: 133,
-                  2005: 136,
+              conflicts = {
+                  n: sorted(names)
+                  for n, names in roster.items()
+                  if len(names) > 1
               }
 
-              for year in [2000, 2004, 2005]:
+              print(
+                  "Roster number conflicts:",
+                  len(conflicts)
+              )
 
-                  players, games = inspect_lineup(
-                      year, 1, "M"
+              return roster
+
+          def investigate_roster():
+
+              lineup = inspect_lineup(
+                  2010, 1, "M", "ロッテ", 144
+              )
+
+              roster = inspect_roster()
+
+              matched = []
+              unresolved = []
+
+              print("\n=== PLAYER JOIN CHECK ===")
+
+              for short_name, refs in sorted(
+                  lineup["players"].items()
+              ):
+
+                  for role, number in sorted(refs):
+
+                      candidates = sorted(
+                          roster.get(number, set())
+                      )
+
+                      if (
+                          role == "f"
+                          and len(candidates) == 1
+                      ):
+
+                          full_name = candidates[0]
+
+                          print(
+                              f"MATCH {short_name}"
+                          )
+                          print(
+                              f"  No.{number}: "
+                              f"{full_name}"
+                          )
+
+                          matched.append((
+                              short_name,
+                              full_name
+                          ))
+
+                      else:
+
+                          print(
+                              f"REVIEW {short_name}"
+                          )
+                          print(
+                              f"  role={role}, "
+                              f"number={number}"
+                          )
+                          print(
+                              f"  candidates="
+                              f"{candidates}"
+                          )
+
+                          unresolved.append((
+                              short_name,
+                              role,
+                              number
+                          ))
+
+              print("\n=== JOIN SUMMARY ===")
+
+              print(
+                  "Matched:",
+                  len(matched)
+              )
+
+              print(
+                  "Unresolved:",
+                  len(unresolved)
+              )
+
+              print(
+                  "Match status:",
+                  "PROVISIONAL"
+              )
+
+              print(
+                  "Permanent player ID:",
+                  "NOT VALIDATED"
+              )
+
+              return {
+                  "matched": len(matched),
+                  "unresolved": len(unresolved)
+              }
+
+          def run_check(label, function):
+
+              print(
+                  f"\n=== CHECK {label} ==="
+              )
+
+              try:
+
+                  result = function()
+
+                  results.append(label)
+
+                  print(
+                      f"CHECK {label}: COMPLETE"
                   )
 
-                  historical.append({
-                      "year": year,
-                      "games": games,
-                      "expected": expected_games[year],
-                      "players": len(players)
-                  })
+                  return result
 
-          else:
+              except requests.RequestException as exc:
 
-              raise ValueError(
-                  f"Unknown scope: {SCOPE}"
-              )
+                  failures.append(label)
 
-          print("\n=== IDENTITY SUMMARY ===")
+                  print(
+                      f"NETWORK ERROR: {exc}"
+                  )
 
-          for result in results:
+                  raise
 
-              print(
-                  f'{result["year"]} '
-                  f'{result["team"]} '
-                  f'{result["name"]}'
-              )
+              except Exception as exc:
 
-              print("Path:", result["path"])
-              print("Title:", result["title"])
-              print(
-                  "NPB links:",
-                  len(result["npb_links"])
-              )
+                  failures.append(label)
 
-          print("\n=== HISTORICAL SUMMARY ===")
+                  print(
+                      f"CHECK {label}: FAILED"
+                  )
 
-          for item in historical:
+                  print(
+                      type(exc).__name__,
+                      str(exc)
+                  )
 
-              print(
-                  f'{item["year"]}: '
-                  f'{item["games"]} games, '
-                  f'{item["players"]} players'
-              )
+                  return None
 
-              print(
-                  "Expected games:",
-                  item["expected"]
-              )
-
-              print(
-                  "Coverage:",
-                  "PASS"
-                  if item["games"] == item["expected"]
-                  else "REVIEW REQUIRED"
-              )
-
-          print("\n=== FINAL SUMMARY ===")
-
+          print("=== PHASE 3 ===")
           print("Scope:", SCOPE)
-          print("HTTP requests:", request_count)
-          print("Player pages inspected:", len(results))
-          print("Historical years inspected:",
-                len(historical))
 
-          print("Permanent player ID: NOT VALIDATED")
-          print("Data publication: DISABLED")
+          try:
 
-          if SCOPE == "identity" and len(results) != 5:
-              raise SystemExit(
-                  "Some player pages require review"
+              if SCOPE == "roster":
+
+                  run_check(
+                      "ROSTER JOIN",
+                      investigate_roster
+                  )
+
+              elif SCOPE == "historical":
+
+                  for year in [
+                      2000, 2004, 2005
+                  ]:
+
+                      run_check(
+                          f"HISTORICAL {year}",
+                          lambda y=year:
+                              inspect_lineup(
+                                  y, 1, "M",
+                                  "ロッテ"
+                              )
+                      )
+
+              elif SCOPE == "league_probe":
+
+                  targets = [
+                      (2010, 1, "M", "ロッテ"),
+                      (2010, 0, "T", "阪神"),
+                      (2010, 0, "G", "巨人"),
+                  ]
+
+                  for year, league, team, label in targets:
+
+                      run_check(
+                          f"TEAM {team}",
+                          lambda y=year,
+                                 l=league,
+                                 t=team,
+                                 n=label:
+                              inspect_lineup(
+                                  y, l, t, n, 144
+                              )
+                      )
+
+              else:
+
+                  raise ValueError(
+                      f"Unknown scope: {SCOPE}"
+                  )
+
+          except requests.RequestException:
+
+              print(
+                  "Stopping further requests"
               )
 
-          if SCOPE == "historical" and any(
-              x["games"] != x["expected"]
-              for x in historical
-          ):
-              raise SystemExit(
-                  "Historical coverage requires review"
+          finally:
+
+              session.close()
+
+              print("\n=== FINAL SUMMARY ===")
+
+              print("Scope:", SCOPE)
+              print("Requests:", request_count)
+              print("Completed:", len(results))
+              print("Failed:", len(failures))
+
+              for label in results:
+                  print("COMPLETE:", label)
+
+              for label in failures:
+                  print("FAILED:", label)
+
+              print(
+                  "Data publication: DISABLED"
               )
 
-          print("PHASE 2-C INVESTIGATION: COMPLETE")
+              print(
+                  "Cross-year identity: "
+                  "NOT VALIDATED"
+              )
+
+          if failures:
+              raise SystemExit(
+                  "PHASE 3: REVIEW REQUIRED"
+              )
+
+          print(
+              "PHASE 3 INVESTIGATION: COMPLETE"
+          )
           PY
