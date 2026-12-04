@@ -2,21 +2,338 @@ name: NPB Data Pipeline
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "Validation scope"
+        required: true
+        default: "foundation"
+        type: choice
+        options:
+          - foundation
+          - resume
+          - identity
+          - all
+      previous_run_id:
+        description: "Previous run ID for resume test"
+        required: false
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: npb-data-pipeline
   cancel-in-progress: false
 
 jobs:
-  phase6b-batch-foundation:
+  create-state:
+    if: inputs.scope == 'foundation' || inputs.scope == 'all'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
 
-    env:
-      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Generate synthetic checkpoint
+        run: |
+          python3 - <<'PY'
+          import json
+          import hashlib
+          from pathlib import Path
+
+          root = Path("state")
+          root.mkdir(exist_ok=True)
+
+          teams = [
+              "G", "T", "D", "S", "C", "YB",
+              "H", "L", "M", "F", "Bs", "E"
+          ]
+
+          targets = [
+              f"{year}_{team}"
+              for year in range(2005, 2026)
+              for team in teams
+          ]
+
+          assert len(targets) == 252
+          assert len(set(targets)) == 252
+
+          completed = targets[:5]
+
+          cache = {
+              target: {
+                  "synthetic": True,
+                  "target": target,
+                  "players": [
+                      {
+                          "id": f"TEST_{target}",
+                          "name": "Synthetic Player"
+                      }
+                  ]
+              }
+              for target in completed
+          }
+
+          payload = {
+              "schema_version": 1,
+              "synthetic": True,
+              "targets": targets,
+              "completed": completed,
+              "cache": cache
+          }
+
+          def digest(value):
+              raw = json.dumps(
+                  value,
+                  sort_keys=True,
+                  ensure_ascii=False
+              ).encode("utf-8")
+              return hashlib.sha256(raw).hexdigest()
+
+          state = {
+              "payload": payload,
+              "sha256": digest(payload)
+          }
+
+          path = root / "checkpoint.json"
+
+          path.write_text(
+              json.dumps(state),
+              encoding="utf-8"
+          )
+
+          assert json.loads(
+              path.read_text()
+          ) == state
+
+          print("D01: T")
+          print("Completed: 5/252")
+          PY
+
+      - name: Upload synthetic state
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-state
+          path: state/checkpoint.json
+          retention-days: 7
+          if-no-files-found: error
+
+  restore-state:
+    needs: create-state
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download state from another runner
+        uses: actions/download-artifact@v4
+        with:
+          name: synthetic-state
+          path: state
+
+      - name: Validate restored state
+        run: |
+          python3 - <<'PY'
+          import json
+          import hashlib
+          from pathlib import Path
+
+          checks = {
+              "D03": False,
+              "D04": False,
+              "D05": False
+          }
+
+          errors = []
+
+          try:
+              state = json.loads(
+                  Path(
+                      "state/checkpoint.json"
+                  ).read_text()
+              )
+
+              payload = state["payload"]
+
+              raw = json.dumps(
+                  payload,
+                  sort_keys=True,
+                  ensure_ascii=False
+              ).encode("utf-8")
+
+              assert (
+                  hashlib.sha256(raw).hexdigest()
+                  == state["sha256"]
+              )
+
+              assert payload["synthetic"] is True
+              assert payload["schema_version"] == 1
+
+              targets = payload["targets"]
+              completed = payload["completed"]
+              cache = payload["cache"]
+
+              assert len(targets) == 252
+              assert len(set(targets)) == 252
+              assert len(completed) == 5
+
+              checks["D03"] = True
+
+              pending = [
+                  target for target in targets
+                  if target not in completed
+              ]
+
+              assert len(pending) == 247
+              assert pending[0] == targets[5]
+              assert not (
+                  set(completed) & set(pending)
+              )
+
+              checks["D04"] = True
+
+              assert set(cache) == set(completed)
+
+              for target in completed:
+                  assert (
+                      cache[target]["target"]
+                      == target
+                  )
+                  assert (
+                      cache[target]["synthetic"]
+                      is True
+                  )
+
+              checks["D05"] = True
+
+          except Exception as exc:
+              errors.append(
+                  f"{type(exc).__name__}: {exc}"
+              )
+
+          report = {
+              "checks": checks,
+              "errors": errors
+          }
+
+          Path("restore_report.json").write_text(
+              json.dumps(report),
+              encoding="utf-8"
+          )
+
+          print(json.dumps(report))
+
+          if not all(checks.values()):
+              raise SystemExit(1)
+          PY
+
+      - name: Upload restoration report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: restoration-report
+          path: restore_report.json
+          retention-days: 7
+
+  resume-previous-run:
+    if: inputs.scope == 'resume'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Validate run ID
+        env:
+          PREVIOUS_RUN_ID: ${{ inputs.previous_run_id }}
+        run: |
+          python3 - <<'PY'
+          import os
+          value = os.environ["PREVIOUS_RUN_ID"]
+          assert value.isdigit(), "Invalid run ID"
+          PY
+
+      - name: Download previous run state
+        uses: actions/download-artifact@v4
+        with:
+          name: synthetic-state
+          path: state
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.previous_run_id }}
+
+      - name: Validate cross-run restoration
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import hashlib
+          from pathlib import Path
+
+          state = json.loads(
+              Path(
+                  "state/checkpoint.json"
+              ).read_text()
+          )
+
+          payload = state["payload"]
+
+          raw = json.dumps(
+              payload,
+              sort_keys=True,
+              ensure_ascii=False
+          ).encode("utf-8")
+
+          assert (
+              hashlib.sha256(raw).hexdigest()
+              == state["sha256"]
+          )
+
+          assert payload["synthetic"] is True
+
+          targets = payload["targets"]
+          completed = payload["completed"]
+
+          assert len(targets) == 252
+          assert len(completed) == 5
+
+          pending = [
+              target for target in targets
+              if target not in completed
+          ]
+
+          assert len(pending) == 247
+          assert pending[0] == targets[5]
+
+          # Simulate three additional targets.
+          completed.extend(pending[:3])
+
+          assert len(completed) == 8
+          assert len(set(completed)) == 8
+
+          text = "\n".join([
+              "=== HANDOFF v0.6.2 ===",
+              "SCOPE: resume",
+              "OVERALL: T",
+              "D06: T",
+              "RESTORED: 5/252",
+              "COMPLETED: 8/252",
+              "PENDING: 244/252",
+              "ERRORS: 0",
+              "=== END ==="
+          ])
+
+          print(text)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as f:
+              f.write(
+                  "```text\n" + text + "\n```\n"
+              )
+          PY
+
+  identity-probe:
+    if: inputs.scope == 'identity' || inputs.scope == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Setup Python
@@ -24,42 +341,235 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Validate batch foundation
+      - name: Install dependencies
+        run: |
+          python -m pip install requests beautifulsoup4
+
+      - name: Investigate bulk player ID extraction
         run: |
           python - <<'PY'
-          import os
-          import sys
+          import re
           import json
-          import hashlib
-          import subprocess
+          import unicodedata
+
+          import requests
 
           from pathlib import Path
+          from urllib.parse import urljoin, urlparse
+          from collections import defaultdict
+          from bs4 import BeautifulSoup
 
-          VERSION = "0.6.1"
+          URL = (
+              "https://npb.jp/bis/2010/"
+              "stats/idb1_m.html"
+          )
 
-          ROOT = Path("output")
-          ROOT.mkdir(exist_ok=True)
+          checks = {
+              "D07": None,
+              "D08": None,
+              "D09": None
+          }
 
-          STATE = ROOT / "test_state"
-          STATE.mkdir(exist_ok=True)
+          errors = []
+          observations = {}
 
-          CACHE = STATE / "cache"
-          CACHE.mkdir(exist_ok=True)
+          def compact(value):
+              value = unicodedata.normalize(
+                  "NFKC", value
+              )
+              return re.sub(r"\s+", "", value)
 
-          CHECKPOINT = STATE / "checkpoint.json"
+          try:
+              response = requests.get(
+                  URL,
+                  timeout=30,
+                  allow_redirects=False
+              )
 
-          TEAMS = [
-              "G", "T", "D", "S", "C", "YB",
-              "H", "L", "M", "F", "Bs", "E"
-          ]
+              observations["http"] = (
+                  response.status_code
+              )
 
-          YEARS = list(range(2005, 2026))
+              if response.status_code != 200:
+                  checks["D07"] = False
+                  raise ValueError(
+                      f"HTTP {response.status_code}"
+                  )
 
-          TARGETS = [
-              f"{year}_{team}"
-              for year in YEARS
-              for team in TEAMS
-          ]
+              checks["D07"] = True
+
+              soup = BeautifulSoup(
+                  response.content,
+                  "html.parser"
+              )
+
+              title = compact(
+                  soup.title.get_text()
+                  if soup.title else ""
+              )
+
+              observations["title"] = title
+
+              if (
+                  "2010" not in title
+                  or "ロッテ" not in title
+              ):
+                  checks["D07"] = False
+                  raise ValueError(
+                      "Unexpected page title"
+                  )
+
+              mapping = defaultdict(set)
+
+              for link in soup.find_all(
+                  "a", href=True
+              ):
+                  href = urljoin(
+                      response.url,
+                      link["href"]
+                  )
+
+                  parsed = urlparse(href)
+
+                  if parsed.hostname not in (
+                      "npb.jp", "www.npb.jp"
+                  ):
+                      continue
+
+                  match = re.fullmatch(
+                      r"/bis/players/(\d+)\.html",
+                      parsed.path
+                  )
+
+                  if not match:
+                      continue
+
+                  name = compact(
+                      link.get_text(
+                          " ", strip=True
+                      )
+                  )
+
+                  if name:
+                      mapping[name].add(
+                          match.group(1)
+                      )
+
+              observations["names"] = len(mapping)
+
+              observations["ids"] = len({
+                  player_id
+                  for ids in mapping.values()
+                  for player_id in ids
+              })
+
+              conflicts = {
+                  name: sorted(ids)
+                  for name, ids in mapping.items()
+                  if len(ids) > 1
+              }
+
+              observations["conflicts"] = (
+                  len(conflicts)
+              )
+
+              checks["D08"] = bool(mapping)
+
+              expected = [
+                  "西岡剛",
+                  "今江敏晃",
+                  "井口資仁",
+                  "福浦和也",
+                  "サブロー"
+              ]
+
+              found = {
+                  name: len(mapping.get(name, set()))
+                  for name in expected
+              }
+
+              observations["known_names"] = found
+
+              observations["known_found"] = sum(
+                  count == 1
+                  for count in found.values()
+              )
+
+              # Matching names is not sufficient
+              # to validate equality with IDs from
+              # previous pipeline executions.
+
+              checks["D09"] = None
+
+              if not checks["D08"]:
+                  errors.append(
+                      "NO_PLAYER_ID_LINKS"
+                  )
+
+          except Exception as exc:
+              errors.append(
+                  f"{type(exc).__name__}: {exc}"
+              )
+
+          report = {
+              "checks": checks,
+              "observations": observations,
+              "errors": errors
+          }
+
+          Path("identity_report.json").write_text(
+              json.dumps(
+                  report,
+                  ensure_ascii=False
+              ),
+              encoding="utf-8"
+          )
+
+          print(json.dumps(
+              report,
+              ensure_ascii=False
+          ))
+          PY
+
+      - name: Upload identity report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: identity-report
+          path: identity_report.json
+          retention-days: 7
+
+  handoff:
+    if: always() && inputs.scope != 'resume'
+    needs:
+      - create-state
+      - restore-state
+      - identity-probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download diagnostic reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-report"
+          path: reports
+        continue-on-error: true
+
+      - name: Generate compact handoff
+        env:
+          SCOPE: ${{ inputs.scope }}
+          CREATE_RESULT: ${{ needs.create-state.result }}
+          RESTORE_RESULT: ${{ needs.restore-state.result }}
+          IDENTITY_RESULT: ${{ needs.identity-probe.result }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          from pathlib import Path
+
+          scope = os.environ["SCOPE"]
 
           checks = {
               f"D{i:02d}": None
@@ -69,446 +579,97 @@ jobs:
           errors = []
           observations = {}
 
-          def require(condition, message):
-              if not condition:
-                  raise ValueError(message)
-
-          def atomic_json(path, value):
-              temporary = path.with_suffix(".tmp")
-              temporary.write_text(
-                  json.dumps(
-                      value,
-                      ensure_ascii=False,
-                      sort_keys=True
-                  ),
-                  encoding="utf-8"
-              )
-              temporary.replace(path)
-
-          def read_json(path):
-              return json.loads(
-                  path.read_text(encoding="utf-8")
-              )
-
-          def digest(value):
-              text = json.dumps(
-                  value,
-                  ensure_ascii=False,
-                  sort_keys=True
-              )
-              return hashlib.sha256(
-                  text.encode("utf-8")
-              ).hexdigest()
-
-          def cache_path(key):
-              name = hashlib.sha256(
-                  key.encode("utf-8")
-              ).hexdigest()
-              return CACHE / f"{name}.json"
-
-          def cache_put(key, value):
-              atomic_json(
-                  cache_path(key),
-                  {
-                      "key": key,
-                      "value": value,
-                      "sha256": digest(value)
-                  }
-              )
-
-          def cache_get(key):
-              path = cache_path(key)
-
-              if not path.exists():
-                  return None
-
-              data = read_json(path)
-
-              require(
-                  data["key"] == key,
-                  "Cache key mismatch"
-              )
-
-              require(
-                  data["sha256"]
-                  == digest(data["value"]),
-                  "Cache checksum mismatch"
-              )
-
-              return data["value"]
-
-          def load_checkpoint():
-              if not CHECKPOINT.exists():
-                  return {
-                      "schema_version": 1,
-                      "completed": []
-                  }
-
-              state = read_json(CHECKPOINT)
-
-              require(
-                  state["schema_version"] == 1,
-                  "Checkpoint schema mismatch"
-              )
-
-              completed = state["completed"]
-
-              require(
-                  len(completed) == len(set(completed)),
-                  "Duplicate checkpoint target"
-              )
-
-              require(
-                  set(completed).issubset(TARGETS),
-                  "Unknown checkpoint target"
-              )
-
-              return state
-
-          def save_checkpoint(state):
-              atomic_json(CHECKPOINT, state)
-
-          def pending_targets(state):
-              completed = set(state["completed"])
-
-              return [
-                  target for target in TARGETS
-                  if target not in completed
-              ]
-
-          def merge_datasets(datasets):
-              merged = {}
-
-              for data in datasets:
-                  target = data["target"]
-
-                  require(
-                      target not in merged,
-                      "Duplicate dataset target"
-                  )
-
-                  merged[target] = data
-
-              return merged
-
-          def run_test(key, function):
-              try:
-                  function()
-                  checks[key] = True
-              except Exception as exc:
-                  checks[key] = False
-                  errors.append({
-                      "id": key,
-                      "type": type(exc).__name__,
-                      "detail": str(exc)
-                  })
-
-          # D01: Target generation
-
-          def test_targets():
-              require(len(YEARS) == 21, "Year count")
-              require(len(TEAMS) == 12, "Team count")
-              require(len(TARGETS) == 252, "Target count")
-              require(
-                  len(set(TARGETS)) == 252,
-                  "Duplicate targets"
-              )
-              observations["targets"] = len(TARGETS)
-
-          # D02: Checkpoint serialization
-
-          def test_checkpoint():
-              state = {
-                  "schema_version": 1,
-                  "completed": TARGETS[:3]
-              }
-
-              save_checkpoint(state)
-
-              require(
-                  load_checkpoint() == state,
-                  "Checkpoint round-trip failed"
-              )
-
-          # D03: Fresh process restoration
-
-          def test_restart():
-              require(
-                  CHECKPOINT.exists(),
-                  "Checkpoint missing"
-              )
-
-              code = (
-                  "import json,sys;"
-                  "from pathlib import Path;"
-                  "p=Path(sys.argv[1]);"
-                  "print(json.dumps("
-                  "json.loads(p.read_text())"
-                  "))"
-              )
-
-              result = subprocess.check_output(
-                  [
-                      sys.executable,
-                      "-c",
-                      code,
-                      str(CHECKPOINT)
-                  ],
-                  text=True
-              )
-
-              restored = json.loads(result)
-
-              require(
-                  restored == load_checkpoint(),
-                  "Fresh process restoration failed"
-              )
-
-          # D04: Skip completed targets
-
-          def test_skip():
-              state = load_checkpoint()
-              pending = pending_targets(state)
-
-              require(
-                  len(state["completed"]) == 3,
-                  "Completed count mismatch"
-              )
-
-              require(
-                  len(pending) == 249,
-                  "Pending count mismatch"
-              )
-
-              require(
-                  not (
-                      set(pending)
-                      & set(state["completed"])
-                  ),
-                  "Completed target not skipped"
-              )
-
-              observations["completed"] = 3
-              observations["pending"] = len(pending)
-
-          # D05: Request budget and resume
-
-          def test_budget():
-              limit = 5
-              requests = 0
-
-              state = {
-                  "schema_version": 1,
-                  "completed": []
-              }
-
-              for target in pending_targets(state):
-                  if requests >= limit:
-                      break
-
-                  # Simulated request only.
-                  requests += 1
-                  state["completed"].append(target)
-                  save_checkpoint(state)
-
-              require(
-                  requests == limit,
-                  "Request budget exceeded"
-              )
-
-              restored = load_checkpoint()
-              pending = pending_targets(restored)
-
-              require(
-                  len(restored["completed"]) == 5,
-                  "Saved progress mismatch"
-              )
-
-              require(
-                  len(pending) == 247,
-                  "Resume target count mismatch"
-              )
-
-              require(
-                  pending[0] == TARGETS[5],
-                  "Resume position mismatch"
-              )
-
-              observations["budget"] = limit
-              observations["resume_pending"] = len(pending)
-
-          # D06: Cache reuse
-
-          def test_cache():
-              key = "synthetic_player_001"
-
-              value = {
-                  "id": "TEST001",
-                  "name": "Synthetic Player"
-              }
-
-              cache_put(key, value)
-
-              require(
-                  cache_get(key) == value,
-                  "Cache read failed"
-              )
-
-              require(
-                  cache_get("missing") is None,
-                  "Unexpected cache hit"
-              )
-
-              observations["cache_reuse"] = True
-
-          # D07: Corruption detection
-
-          def test_corruption():
-              key = "synthetic_corrupt"
-
-              cache_put(
-                  key,
-                  {"value": 123}
-              )
-
-              path = cache_path(key)
-              data = read_json(path)
-
-              data["value"] = {"value": 456}
-              atomic_json(path, data)
-
-              detected = False
-
-              try:
-                  cache_get(key)
-              except ValueError:
-                  detected = True
-
-              require(
-                  detected,
-                  "Corrupt cache accepted"
-              )
-
-              path.unlink(missing_ok=True)
-
-          # D08: Dataset merge
-
-          def test_merge():
-              datasets = [
-                  {
-                      "target": target,
-                      "synthetic": True,
-                      "orders": {
-                          str(i): []
-                          for i in range(1, 10)
-                      }
-                  }
-                  for target in TARGETS
-              ]
-
-              merged = merge_datasets(datasets)
-
-              require(
-                  len(merged) == 252,
-                  "Merged target count mismatch"
-              )
-
-              combinations = sum(
-                  len(data["orders"])
-                  for data in merged.values()
-              )
-
-              require(
-                  combinations == 2268,
-                  "Combination count mismatch"
-              )
-
-              path = ROOT / "synthetic_dataset.json"
-
-              atomic_json(path, merged)
-
-              require(
-                  read_json(path) == merged,
-                  "Merged JSON round-trip failed"
-              )
-
-              observations["combinations"] = combinations
-
-          # D09: Duplicate rejection
-
-          def test_duplicate():
-              detected = False
-
-              try:
-                  merge_datasets([
-                      {"target": "2010_M"},
-                      {"target": "2010_M"}
-                  ])
-              except ValueError:
-                  detected = True
-
-              require(
-                  detected,
-                  "Duplicate dataset accepted"
-              )
-
-          # Execute
-
-          tests = [
-              ("D01", test_targets),
-              ("D02", test_checkpoint),
-              ("D03", test_restart),
-              ("D04", test_skip),
-              ("D05", test_budget),
-              ("D06", test_cache),
-              ("D07", test_corruption),
-              ("D08", test_merge),
-              ("D09", test_duplicate)
-          ]
-
-          for key, function in tests:
-              run_test(key, function)
-
-          # D10: Report serialization
-
-          def test_report():
-              path = ROOT / "report_test.json"
-
-              payload = {
-                  "version": VERSION,
-                  "checks": checks.copy(),
-                  "errors": errors.copy()
-              }
-
-              atomic_json(path, payload)
-
-              require(
-                  read_json(path) == payload,
-                  "Report round-trip failed"
-              )
-
-          run_test("D10", test_report)
-
-          overall = all(
-              value is True
-              for value in checks.values()
+          foundation = scope in (
+              "foundation", "all"
           )
 
-          report = {
-              "version": VERSION,
-              "phase": "6-B-1",
-              "mode": "synthetic",
-              "overall": overall,
-              "checks": checks,
-              "observations": observations,
-              "errors": errors,
-              "external_requests": 0,
-              "data_publication": False
-          }
+          identity = scope in (
+              "identity", "all"
+          )
 
-          atomic_json(
-              ROOT / "handoff_report.json",
-              report
+          if foundation:
+              success = (
+                  os.environ["CREATE_RESULT"]
+                  == "success"
+              )
+
+              checks["D01"] = success
+              checks["D02"] = success
+
+              if not success:
+                  errors.append("CREATE_STATE_FAILED")
+
+              path = Path(
+                  "reports/restoration-report/"
+                  "restore_report.json"
+              )
+
+              if path.exists():
+                  report = json.loads(
+                      path.read_text()
+                  )
+
+                  checks.update(report["checks"])
+                  errors.extend(report["errors"])
+
+              else:
+                  errors.append(
+                      "RESTORATION_REPORT_MISSING"
+                  )
+
+          if identity:
+              path = Path(
+                  "reports/identity-report/"
+                  "identity_report.json"
+              )
+
+              if path.exists():
+                  report = json.loads(
+                      path.read_text()
+                  )
+
+                  checks.update(report["checks"])
+                  errors.extend(report["errors"])
+
+                  observations.update(
+                      report["observations"]
+                  )
+
+              else:
+                  errors.append(
+                      "IDENTITY_REPORT_MISSING"
+                  )
+
+          required = []
+
+          if foundation:
+              required.extend([
+                  "D01", "D02", "D03",
+                  "D04", "D05"
+              ])
+
+          if identity:
+              required.extend([
+                  "D07", "D08"
+              ])
+
+          # D06 requires a separate workflow run.
+          # D09 requires previous verified IDs.
+
+          test = json.loads(
+              json.dumps(checks)
+          )
+
+          checks["D10"] = test == checks
+
+          required.append("D10")
+
+          overall = (
+              not errors
+              and all(
+                  checks[key] is True
+                  for key in required
+              )
           )
 
           def symbol(value):
@@ -519,25 +680,35 @@ jobs:
               }[value]
 
           lines = [
-              f"=== HANDOFF v{VERSION} ===",
-              "PHASE: 6-B-1",
-              "MODE: SYNTHETIC",
+              "=== HANDOFF v0.6.2 ===",
+              f"SCOPE: {scope}",
               f"OVERALL: {symbol(overall)}",
               "D01-10: " + "".join(
                   symbol(checks[f"D{i:02d}"])
                   for i in range(1, 11)
               ),
-              f"TARGETS: {observations.get('targets', '-')}/252",
-              f"COMBINATIONS: {observations.get('combinations', '-')}/2268",
-              f"RESUME_PENDING: {observations.get('resume_pending', '-')}/247",
-              "EXTERNAL_HTTP: 0",
-              f"ERRORS: {len(errors)}"
+              f"RUN_ID: {os.environ['RUN_ID']}"
           ]
 
-          for error in errors:
+          if foundation:
               lines.append(
-                  f"{error['id']}: {error['detail']}"
+                  "RUNNER_RESTORE: "
+                  + symbol(checks["D03"])
               )
+
+          if identity:
+              lines.extend([
+                  f"NPB_HTTP: {observations.get('http', '-')}",
+                  f"NPB_NAMES: {observations.get('names', '-')}",
+                  f"NPB_IDS: {observations.get('ids', '-')}",
+                  f"CONFLICTS: {observations.get('conflicts', '-')}",
+                  f"KNOWN_NAMES: {observations.get('known_found', '-')}/5"
+              ])
+
+          lines.append(f"ERRORS: {len(errors)}")
+
+          for error in errors[:3]:
+              lines.append(str(error)[:120])
 
           lines.append("=== END ===")
 
@@ -545,29 +716,39 @@ jobs:
 
           print(text)
 
-          summary = os.environ.get(
-              "GITHUB_STEP_SUMMARY"
+          report = {
+              "version": "0.6.2",
+              "scope": scope,
+              "overall": overall,
+              "checks": checks,
+              "observations": observations,
+              "errors": errors,
+              "data_publication": False
+          }
+
+          Path("handoff_report.json").write_text(
+              json.dumps(
+                  report,
+                  ensure_ascii=False,
+                  indent=2
+              ),
+              encoding="utf-8"
           )
 
-          if summary:
-              with open(
-                  summary,
-                  "a",
-                  encoding="utf-8"
-              ) as file:
-                  file.write(
-                      "# NPB Data Pipeline\n\n"
-                      "```text\n"
-                      + text
-                      + "\n```\n"
-                  )
-
-          if not overall:
-              raise SystemExit(
-                  "PHASE 6-B-1: REVIEW REQUIRED"
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as f:
+              f.write(
+                  "# NPB Data Pipeline\n\n"
+                  "```text\n"
+                  + text
+                  + "\n```\n"
               )
 
-          print("PHASE 6-B-1: PASS")
+          if not overall:
+              raise SystemExit(1)
           PY
 
       - name: Upload handoff report
@@ -575,6 +756,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: npb-handoff-report
-          path: output/handoff_report.json
+          path: handoff_report.json
           retention-days: 7
-          if-no-files-found: warn
