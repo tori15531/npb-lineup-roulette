@@ -10,13 +10,8 @@ on:
         type: choice
         options:
           - foundation
-          - resume
           - identity
           - all
-      previous_run_id:
-        description: "Previous run ID for resume test"
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -27,59 +22,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  create-state:
+  update-checkpoint:
     if: inputs.scope == 'foundation' || inputs.scope == 'all'
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      - name: Generate synthetic checkpoint
+      - name: Download previous synthetic state
+        uses: actions/download-artifact@v4
+        with:
+          name: synthetic-state
+          path: state
+          github-token: ${{ github.token }}
+          run-id: '47275066532'
+
+      - name: Update and save checkpoint
         run: |
           python3 - <<'PY'
           import json
           import hashlib
           from pathlib import Path
-
-          root = Path("state")
-          root.mkdir(exist_ok=True)
-
-          teams = [
-              "G", "T", "D", "S", "C", "YB",
-              "H", "L", "M", "F", "Bs", "E"
-          ]
-
-          targets = [
-              f"{year}_{team}"
-              for year in range(2005, 2026)
-              for team in teams
-          ]
-
-          assert len(targets) == 252
-          assert len(set(targets)) == 252
-
-          completed = targets[:5]
-
-          cache = {
-              target: {
-                  "synthetic": True,
-                  "target": target,
-                  "players": [
-                      {
-                          "id": f"TEST_{target}",
-                          "name": "Synthetic Player"
-                      }
-                  ]
-              }
-              for target in completed
-          }
-
-          payload = {
-              "schema_version": 1,
-              "synthetic": True,
-              "targets": targets,
-              "completed": completed,
-              "cache": cache
-          }
 
           def digest(value):
               raw = json.dumps(
@@ -89,186 +51,102 @@ jobs:
               ).encode("utf-8")
               return hashlib.sha256(raw).hexdigest()
 
-          state = {
-              "payload": payload,
-              "sha256": digest(payload)
-          }
+          path = Path("state/checkpoint.json")
+          state = json.loads(path.read_text())
+          payload = state["payload"]
 
-          path = root / "checkpoint.json"
+          assert digest(payload) == state["sha256"]
+          assert payload["synthetic"] is True
+          assert payload["schema_version"] == 1
 
-          path.write_text(
-              json.dumps(state),
+          targets = payload["targets"]
+          completed = payload["completed"]
+          cache = payload["cache"]
+
+          assert len(targets) == 252
+          assert len(set(targets)) == 252
+          assert len(completed) == 5
+          assert len(set(completed)) == 5
+          assert set(cache) == set(completed)
+          assert set(completed).issubset(targets)
+
+          pending = [
+              target for target in targets
+              if target not in completed
+          ]
+
+          assert len(pending) == 247
+
+          for target in pending[:3]:
+              completed.append(target)
+
+              cache[target] = {
+                  "synthetic": True,
+                  "target": target,
+                  "players": [
+                      {
+                          "id": f"TEST_{target}",
+                          "name": "Synthetic Player"
+                      }
+                  ]
+              }
+
+          assert len(completed) == 8
+          assert len(set(completed)) == 8
+          assert set(cache) == set(completed)
+
+          state["sha256"] = digest(payload)
+
+          temporary = path.with_suffix(".tmp")
+
+          temporary.write_text(
+              json.dumps(
+                  state,
+                  ensure_ascii=False
+              ),
               encoding="utf-8"
           )
+
+          temporary.replace(path)
 
           assert json.loads(
               path.read_text()
           ) == state
 
-          print("D01: T")
-          print("Completed: 5/252")
+          print("CHECKPOINT_UPDATED: T")
+          print("COMPLETED: 8/252")
+          print("PENDING: 244/252")
           PY
 
-      - name: Upload synthetic state
+      - name: Upload updated synthetic checkpoint
         uses: actions/upload-artifact@v4
         with:
-          name: synthetic-state
+          name: updated-synthetic-state
           path: state/checkpoint.json
           retention-days: 7
           if-no-files-found: error
 
-  restore-state:
-    needs: create-state
+  restore-updated-checkpoint:
+    needs: update-checkpoint
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      - name: Download state from another runner
+      - name: Download updated checkpoint
         uses: actions/download-artifact@v4
         with:
-          name: synthetic-state
+          name: updated-synthetic-state
           path: state
 
-      - name: Validate restored state
+      - name: Validate updated checkpoint
         run: |
           python3 - <<'PY'
-          import json
-          import hashlib
-          from pathlib import Path
-
-          checks = {
-              "D03": False,
-              "D04": False,
-              "D05": False
-          }
-
-          errors = []
-
-          try:
-              state = json.loads(
-                  Path(
-                      "state/checkpoint.json"
-                  ).read_text()
-              )
-
-              payload = state["payload"]
-
-              raw = json.dumps(
-                  payload,
-                  sort_keys=True,
-                  ensure_ascii=False
-              ).encode("utf-8")
-
-              assert (
-                  hashlib.sha256(raw).hexdigest()
-                  == state["sha256"]
-              )
-
-              assert payload["synthetic"] is True
-              assert payload["schema_version"] == 1
-
-              targets = payload["targets"]
-              completed = payload["completed"]
-              cache = payload["cache"]
-
-              assert len(targets) == 252
-              assert len(set(targets)) == 252
-              assert len(completed) == 5
-
-              checks["D03"] = True
-
-              pending = [
-                  target for target in targets
-                  if target not in completed
-              ]
-
-              assert len(pending) == 247
-              assert pending[0] == targets[5]
-              assert not (
-                  set(completed) & set(pending)
-              )
-
-              checks["D04"] = True
-
-              assert set(cache) == set(completed)
-
-              for target in completed:
-                  assert (
-                      cache[target]["target"]
-                      == target
-                  )
-                  assert (
-                      cache[target]["synthetic"]
-                      is True
-                  )
-
-              checks["D05"] = True
-
-          except Exception as exc:
-              errors.append(
-                  f"{type(exc).__name__}: {exc}"
-              )
-
-          report = {
-              "checks": checks,
-              "errors": errors
-          }
-
-          Path("restore_report.json").write_text(
-              json.dumps(report),
-              encoding="utf-8"
-          )
-
-          print(json.dumps(report))
-
-          if not all(checks.values()):
-              raise SystemExit(1)
-          PY
-
-      - name: Upload restoration report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: restoration-report
-          path: restore_report.json
-          retention-days: 7
-
-  resume-previous-run:
-    if: inputs.scope == 'resume'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-
-    steps:
-      - name: Validate run ID
-        env:
-          PREVIOUS_RUN_ID: ${{ inputs.previous_run_id }}
-        run: |
-          python3 - <<'PY'
-          import os
-          value = os.environ["PREVIOUS_RUN_ID"]
-          assert value.isdigit(), "Invalid run ID"
-          PY
-
-      - name: Download previous run state
-        uses: actions/download-artifact@v4
-        with:
-          name: synthetic-state
-          path: state
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.previous_run_id }}
-
-      - name: Validate cross-run restoration
-        run: |
-          python3 - <<'PY'
-          import os
           import json
           import hashlib
           from pathlib import Path
 
           state = json.loads(
-              Path(
-                  "state/checkpoint.json"
-              ).read_text()
+              Path("state/checkpoint.json").read_text()
           )
 
           payload = state["payload"]
@@ -285,50 +163,54 @@ jobs:
           )
 
           assert payload["synthetic"] is True
+          assert payload["schema_version"] == 1
 
           targets = payload["targets"]
           completed = payload["completed"]
+          cache = payload["cache"]
 
           assert len(targets) == 252
-          assert len(completed) == 5
+          assert len(set(targets)) == 252
+          assert len(completed) == 8
+          assert len(set(completed)) == 8
+          assert set(cache) == set(completed)
+          assert set(completed).issubset(targets)
+
+          for target in completed:
+              assert cache[target]["target"] == target
+              assert cache[target]["synthetic"] is True
 
           pending = [
               target for target in targets
               if target not in completed
           ]
 
-          assert len(pending) == 247
-          assert pending[0] == targets[5]
+          assert len(pending) == 244
+          assert pending[0] == targets[8]
+          assert not set(pending) & set(completed)
 
-          # Simulate three additional targets.
-          completed.extend(pending[:3])
+          report = {
+              "D09": True,
+              "D10": True,
+              "completed": len(completed),
+              "pending": len(pending)
+          }
 
-          assert len(completed) == 8
-          assert len(set(completed)) == 8
-
-          text = "\n".join([
-              "=== HANDOFF v0.6.2 ===",
-              "SCOPE: resume",
-              "OVERALL: T",
-              "D06: T",
-              "RESTORED: 5/252",
-              "COMPLETED: 8/252",
-              "PENDING: 244/252",
-              "ERRORS: 0",
-              "=== END ==="
-          ])
-
-          print(text)
-
-          with open(
-              os.environ["GITHUB_STEP_SUMMARY"],
-              "a",
+          Path("foundation_report.json").write_text(
+              json.dumps(report),
               encoding="utf-8"
-          ) as f:
-              f.write(
-                  "```text\n" + text + "\n```\n"
-              )
+          )
+
+          print(json.dumps(report))
           PY
+
+      - name: Upload foundation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundation-report
+          path: foundation_report.json
+          retention-days: 7
+          if-no-files-found: error
 
   identity-probe:
     if: inputs.scope == 'identity' || inputs.scope == 'all'
@@ -345,33 +227,41 @@ jobs:
         run: |
           python -m pip install requests beautifulsoup4
 
-      - name: Investigate bulk player ID extraction
+      - name: Validate NPB bulk identity source
         run: |
           python - <<'PY'
           import re
           import json
+          import time
           import unicodedata
-
           import requests
 
           from pathlib import Path
-          from urllib.parse import urljoin, urlparse
           from collections import defaultdict
+          from urllib.parse import urljoin, urlparse
           from bs4 import BeautifulSoup
 
-          URL = (
-              "https://npb.jp/bis/2010/"
-              "stats/idb1_m.html"
+          PLAYER_URL = (
+              "https://npb.jp/bis/players/"
+              "search/yearly/2010/1992001/"
+          )
+
+          INDEX_URL = (
+              "https://npb.jp/bis/players/"
+              "all/index.html"
           )
 
           checks = {
-              "D07": None,
-              "D08": None,
-              "D09": None
+              f"D{i:02d}": None
+              for i in range(1, 9)
           }
 
-          errors = []
           observations = {}
+          errors = []
+          requests_count = 0
+          blocked = False
+
+          session = requests.Session()
 
           def compact(value):
               value = unicodedata.normalize(
@@ -379,56 +269,231 @@ jobs:
               )
               return re.sub(r"\s+", "", value)
 
-          try:
-              response = requests.get(
-                  URL,
-                  timeout=30,
-                  allow_redirects=False
-              )
+          def get_page(url):
+              global requests_count, blocked
 
-              observations["http"] = (
-                  response.status_code
-              )
-
-              if response.status_code != 200:
-                  checks["D07"] = False
-                  raise ValueError(
-                      f"HTTP {response.status_code}"
+              if blocked:
+                  raise RuntimeError(
+                      "Further requests disabled"
                   )
 
-              checks["D07"] = True
+              parsed = urlparse(url)
+
+              if (
+                  parsed.scheme != "https"
+                  or parsed.hostname not in (
+                      "npb.jp", "www.npb.jp"
+                  )
+              ):
+                  raise ValueError("Unexpected URL")
+
+              if requests_count >= 2:
+                  raise RuntimeError("Request limit")
+
+              if requests_count:
+                  time.sleep(5)
+
+              requests_count += 1
+
+              try:
+                  response = session.get(
+                      url,
+                      timeout=30,
+                      allow_redirects=False
+                  )
+              except requests.RequestException:
+                  blocked = True
+                  raise
+
+              if response.status_code != 200:
+                  blocked = True
+                  raise RuntimeError(
+                      f"HTTP {response.status_code}"
+                  )
 
               soup = BeautifulSoup(
                   response.content,
                   "html.parser"
               )
 
+              return response, soup
+
+          def document_base(response, soup):
+              tag = soup.find("base", href=True)
+
+              return (
+                  urljoin(response.url, tag["href"])
+                  if tag else response.url
+              )
+
+          def extract_player_id(url):
+              parsed = urlparse(url)
+
+              if parsed.hostname not in (
+                  "npb.jp", "www.npb.jp"
+              ):
+                  return None
+
+              match = re.fullmatch(
+                  r"/bis/players/(\d+)\.html/?",
+                  parsed.path
+              )
+
+              return match.group(1) if match else None
+
+          def inspect_players():
+              response, soup = get_page(PLAYER_URL)
+
+              checks["D01"] = True
+
               title = compact(
                   soup.title.get_text()
                   if soup.title else ""
               )
 
-              observations["title"] = title
+              checks["D02"] = (
+                  "2010" in title
+                  and "ロッテ" in title
+              )
 
-              if (
-                  "2010" not in title
-                  or "ロッテ" not in title
-              ):
-                  checks["D07"] = False
-                  raise ValueError(
-                      "Unexpected page title"
-                  )
+              if not checks["D02"]:
+                  raise ValueError("Unexpected title")
+
+              base = document_base(response, soup)
 
               mapping = defaultdict(set)
+              ids = set()
+              player_links = 0
 
-              for link in soup.find_all(
-                  "a", href=True
-              ):
-                  href = urljoin(
-                      response.url,
-                      link["href"]
+              for link in soup.find_all("a", href=True):
+                  href = urljoin(base, link["href"])
+                  player_id = extract_player_id(href)
+
+                  if player_id is None:
+                      continue
+
+                  player_links += 1
+                  ids.add(player_id)
+
+                  text = compact(
+                      link.get_text(" ", strip=True)
                   )
 
+                  # Remove career metadata if present.
+                  name = re.split(
+                      r"(?:19|20)\d{2}年",
+                      text,
+                      maxsplit=1
+                  )[0]
+
+                  if name:
+                      mapping[name].add(player_id)
+
+              observations["player_links"] = player_links
+              observations["names"] = len(mapping)
+              observations["ids"] = len(ids)
+
+              checks["D03"] = (
+                  len(mapping) > 0
+                  and len(ids) > 0
+              )
+
+              text = compact(
+                  soup.get_text(" ", strip=True)
+              )
+
+              count_match = re.search(
+                  r"ロッテマリーンズから探す"
+                  r"\((\d+)件\)",
+                  text
+              )
+
+              expected_count = (
+                  int(count_match.group(1))
+                  if count_match else None
+              )
+
+              observations["expected_count"] = expected_count
+
+              checks["D04"] = (
+                  len(ids) == expected_count
+                  if expected_count is not None
+                  else None
+              )
+
+              observations["load_more"] = (
+                  "更に読み込む" in text
+                  or "さらに読み込む" in text
+              )
+
+              fielders = [
+                  "西岡剛",
+                  "今江敏晃",
+                  "井口資仁",
+                  "福浦和也",
+                  "サブロー"
+              ]
+
+              pitchers = [
+                  "成瀬善久",
+                  "唐川侑己",
+                  "渡辺俊介"
+              ]
+
+              def unique_matches(names):
+                  return sum(
+                      len(mapping.get(name, set())) == 1
+                      for name in names
+                  )
+
+              fielders_found = unique_matches(fielders)
+              pitchers_found = unique_matches(pitchers)
+
+              observations["fielders"] = fielders_found
+              observations["pitchers"] = pitchers_found
+
+              checks["D05"] = (
+                  fielders_found == len(fielders)
+              )
+
+              checks["D06"] = (
+                  pitchers_found == len(pitchers)
+              )
+
+              conflicts = {
+                  name: len(values)
+                  for name, values in mapping.items()
+                  if len(values) > 1
+              }
+
+              observations["conflicts"] = len(conflicts)
+
+              checks["D07"] = (
+                  not conflicts and bool(mapping)
+              )
+
+              if not checks["D03"]:
+                  errors.append("NO_PLAYER_ID_LINKS")
+
+                  samples = []
+
+                  for link in soup.find_all("a", href=True):
+                      href = link["href"]
+
+                      if "player" in href.lower():
+                          samples.append(href[:120])
+
+                  observations["link_samples"] = samples[:5]
+
+          def inspect_index():
+              response, soup = get_page(INDEX_URL)
+              base = document_base(response, soup)
+
+              targets = set()
+              years = set()
+
+              for link in soup.find_all("a", href=True):
+                  href = urljoin(base, link["href"])
                   parsed = urlparse(href)
 
                   if parsed.hostname not in (
@@ -437,84 +502,70 @@ jobs:
                       continue
 
                   match = re.fullmatch(
-                      r"/bis/players/(\d+)\.html",
+                      r"/bis/players/search/yearly/"
+                      r"(\d{4})/(\d+)/?",
                       parsed.path
                   )
 
                   if not match:
                       continue
 
-                  name = compact(
-                      link.get_text(
-                          " ", strip=True
-                      )
+                  year = int(match.group(1))
+                  team_id = match.group(2)
+
+                  if 2005 <= year <= 2025:
+                      targets.add((year, team_id))
+                      years.add(year)
+
+              observations["index_targets"] = len(targets)
+              observations["index_years"] = len(years)
+
+              counts = {
+                  year: sum(
+                      target[0] == year
+                      for target in targets
                   )
-
-                  if name:
-                      mapping[name].add(
-                          match.group(1)
-                      )
-
-              observations["names"] = len(mapping)
-
-              observations["ids"] = len({
-                  player_id
-                  for ids in mapping.values()
-                  for player_id in ids
-              })
-
-              conflicts = {
-                  name: sorted(ids)
-                  for name, ids in mapping.items()
-                  if len(ids) > 1
+                  for year in range(2005, 2026)
               }
 
-              observations["conflicts"] = (
-                  len(conflicts)
-              )
-
-              checks["D08"] = bool(mapping)
-
-              expected = [
-                  "西岡剛",
-                  "今江敏晃",
-                  "井口資仁",
-                  "福浦和也",
-                  "サブロー"
-              ]
-
-              found = {
-                  name: len(mapping.get(name, set()))
-                  for name in expected
-              }
-
-              observations["known_names"] = found
-
-              observations["known_found"] = sum(
-                  count == 1
-                  for count in found.values()
-              )
-
-              # Matching names is not sufficient
-              # to validate equality with IDs from
-              # previous pipeline executions.
-
-              checks["D09"] = None
-
-              if not checks["D08"]:
-                  errors.append(
-                      "NO_PLAYER_ID_LINKS"
+              checks["D08"] = (
+                  len(targets) == 252
+                  and len(years) == 21
+                  and all(
+                      count == 12
+                      for count in counts.values()
                   )
+              )
+
+          try:
+              inspect_players()
 
           except Exception as exc:
+              if checks["D01"] is None:
+                  checks["D01"] = False
+
               errors.append(
-                  f"{type(exc).__name__}: {exc}"
+                  f"PLAYERS: {type(exc).__name__}: {exc}"
               )
+
+          if not blocked:
+              try:
+                  inspect_index()
+
+              except Exception as exc:
+                  checks["D08"] = False
+
+                  errors.append(
+                      f"INDEX: {type(exc).__name__}: {exc}"
+                  )
+
+          session.close()
 
           report = {
               "checks": checks,
               "observations": observations,
-              "errors": errors
+              "errors": errors,
+              "requests": requests_count
           }
 
           Path("identity_report.json").write_text(
@@ -538,13 +589,15 @@ jobs:
           name: identity-report
           path: identity_report.json
           retention-days: 7
+          if-no-files-found: error
 
   handoff:
-    if: always() && inputs.scope != 'resume'
+    if: always()
     needs:
-      - create-state
-      - restore-state
+      - update-checkpoint
+      - restore-updated-checkpoint
       - identity-probe
+
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -559,10 +612,9 @@ jobs:
       - name: Generate compact handoff
         env:
           SCOPE: ${{ inputs.scope }}
-          CREATE_RESULT: ${{ needs.create-state.result }}
-          RESTORE_RESULT: ${{ needs.restore-state.result }}
+          UPDATE_RESULT: ${{ needs.update-checkpoint.result }}
+          RESTORE_RESULT: ${{ needs.restore-updated-checkpoint.result }}
           IDENTITY_RESULT: ${{ needs.identity-probe.result }}
-          RUN_ID: ${{ github.run_id }}
         run: |
           python3 - <<'PY'
           import os
@@ -576,93 +628,76 @@ jobs:
               for i in range(1, 11)
           }
 
-          errors = []
           observations = {}
+          errors = []
+          required = []
 
-          foundation = scope in (
-              "foundation", "all"
-          )
-
-          identity = scope in (
-              "identity", "all"
-          )
+          foundation = scope in ("foundation", "all")
+          identity = scope in ("identity", "all")
 
           if foundation:
-              success = (
-                  os.environ["CREATE_RESULT"]
+              required.extend(["D09", "D10"])
+
+              checks["D09"] = (
+                  os.environ["UPDATE_RESULT"]
                   == "success"
               )
 
-              checks["D01"] = success
-              checks["D02"] = success
-
-              if not success:
-                  errors.append("CREATE_STATE_FAILED")
+              checks["D10"] = (
+                  os.environ["RESTORE_RESULT"]
+                  == "success"
+              )
 
               path = Path(
-                  "reports/restoration-report/"
-                  "restore_report.json"
+                  "reports/foundation-report/"
+                  "foundation_report.json"
               )
 
               if path.exists():
-                  report = json.loads(
-                      path.read_text()
+                  report = json.loads(path.read_text())
+
+                  observations["completed"] = (
+                      report["completed"]
                   )
 
-                  checks.update(report["checks"])
-                  errors.extend(report["errors"])
-
+                  observations["pending"] = (
+                      report["pending"]
+                  )
               else:
-                  errors.append(
-                      "RESTORATION_REPORT_MISSING"
-                  )
+                  errors.append("FOUNDATION_REPORT_MISSING")
 
           if identity:
+              required.extend(
+                  f"D{i:02d}"
+                  for i in range(1, 9)
+              )
+
               path = Path(
                   "reports/identity-report/"
                   "identity_report.json"
               )
 
               if path.exists():
-                  report = json.loads(
-                      path.read_text()
-                  )
+                  report = json.loads(path.read_text())
 
                   checks.update(report["checks"])
-                  errors.extend(report["errors"])
-
                   observations.update(
                       report["observations"]
                   )
 
-              else:
-                  errors.append(
-                      "IDENTITY_REPORT_MISSING"
+                  observations["requests"] = (
+                      report["requests"]
                   )
 
-          required = []
+                  errors.extend(report["errors"])
 
-          if foundation:
-              required.extend([
-                  "D01", "D02", "D03",
-                  "D04", "D05"
-              ])
-
-          if identity:
-              required.extend([
-                  "D07", "D08"
-              ])
-
-          # D06 requires a separate workflow run.
-          # D09 requires previous verified IDs.
-
-          test = json.loads(
-              json.dumps(checks)
-          )
-
-          checks["D10"] = test == checks
-
-          required.append("D10")
+                  if (
+                      os.environ["IDENTITY_RESULT"]
+                      != "success"
+                  ):
+                      errors.append("IDENTITY_JOB_FAILED")
+              else:
+                  errors.append("IDENTITY_REPORT_MISSING")
 
           overall = (
               not errors
@@ -679,36 +714,41 @@ jobs:
                   None: "-"
               }[value]
 
+          def obs(key):
+              return observations.get(key, "-")
+
           lines = [
-              "=== HANDOFF v0.6.2 ===",
+              "=== HANDOFF v0.6.3 ===",
               f"SCOPE: {scope}",
               f"OVERALL: {symbol(overall)}",
               "D01-10: " + "".join(
                   symbol(checks[f"D{i:02d}"])
                   for i in range(1, 11)
-              ),
-              f"RUN_ID: {os.environ['RUN_ID']}"
+              )
           ]
 
           if foundation:
-              lines.append(
-                  "RUNNER_RESTORE: "
-                  + symbol(checks["D03"])
-              )
+              lines.extend([
+                  f"COMPLETED: {obs('completed')}/252",
+                  f"PENDING: {obs('pending')}/252"
+              ])
 
           if identity:
               lines.extend([
-                  f"NPB_HTTP: {observations.get('http', '-')}",
-                  f"NPB_NAMES: {observations.get('names', '-')}",
-                  f"NPB_IDS: {observations.get('ids', '-')}",
-                  f"CONFLICTS: {observations.get('conflicts', '-')}",
-                  f"KNOWN_NAMES: {observations.get('known_found', '-')}/5"
+                  f"NPB_IDS: {obs('ids')}/{obs('expected_count')}",
+                  f"FIELDERS: {obs('fielders')}/5",
+                  f"PITCHERS: {obs('pitchers')}/3",
+                  f"CONFLICTS: {obs('conflicts')}",
+                  f"INDEX: {obs('index_targets')}/252",
+                  f"YEARS: {obs('index_years')}/21",
+                  f"LOAD_MORE: {obs('load_more')}",
+                  f"REQUESTS: {obs('requests')}"
               ])
 
           lines.append(f"ERRORS: {len(errors)}")
 
-          for error in errors[:3]:
-              lines.append(str(error)[:120])
+          for error in errors[:2]:
+              lines.append(str(error)[:100])
 
           lines.append("=== END ===")
 
@@ -717,7 +757,7 @@ jobs:
           print(text)
 
           report = {
-              "version": "0.6.2",
+              "version": "0.6.3",
               "scope": scope,
               "overall": overall,
               "checks": checks,
@@ -741,7 +781,6 @@ jobs:
               encoding="utf-8"
           ) as f:
               f.write(
-                  "# NPB Data Pipeline\n\n"
                   "```text\n"
                   + text
                   + "\n```\n"
