@@ -7,8 +7,9 @@ permissions:
   contents: read
 
 jobs:
-  environment-check:
+  phase1-data-validation:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Setup Python
@@ -16,22 +17,183 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Check Python
-        run: python --version
-
       - name: Install dependencies
         run: |
-          python -m pip install requests beautifulsoup4 lxml pandas
+          python -m pip install requests beautifulsoup4
 
-      - name: Environment test
+      - name: Inspect and validate lineup data
         run: |
           python - <<'PY'
           import requests
-          import bs4
-          import lxml
-          import pandas
+          import re
+          import json
+          import unicodedata
+          from collections import Counter
+          from bs4 import BeautifulSoup
 
-          print("Python environment: OK")
-          print("Dependencies: OK")
-          print("NPB Data Pipeline: READY")
+          URL = (
+              "https://nf3.sakura.ne.jp/php/"
+              "stat_disp/stat_disp.php"
+          )
+
+          params = {
+              "leg": 1,
+              "mon": 0,
+              "stvst": "all",
+              "tm": "M",
+              "y": 2010,
+          }
+
+          print("=== PHASE 1 ===")
+          print("Target: 2010 Chiba Lotte Marines")
+
+          response = requests.get(
+              URL,
+              params=params,
+              timeout=30
+          )
+          response.raise_for_status()
+          response.encoding = response.apparent_encoding
+
+          print("HTTP status:", response.status_code)
+          print("URL:", response.url)
+
+          soup = BeautifulSoup(
+              response.text,
+              "html.parser"
+          )
+
+          def normalize(text):
+              return unicodedata.normalize(
+                  "NFKC", text
+              ).strip()
+
+          tables = soup.find_all("table")
+          print("Tables found:", len(tables))
+
+          games = []
+          counts = {
+              i: Counter()
+              for i in range(1, 10)
+          }
+          seen = set()
+
+          for table in tables:
+              rows = table.find_all("tr")
+              columns = None
+
+              for row in rows:
+                  cells = row.find_all(
+                      ["td", "th"],
+                      recursive=False
+                  )
+
+                  values = [
+                      normalize(c.get_text(" ", strip=True))
+                      for c in cells
+                  ]
+
+                  if all(
+                      f"{i}番" in values
+                      for i in range(1, 10)
+                  ):
+                      columns = {
+                          i: values.index(f"{i}番")
+                          for i in range(1, 10)
+                      }
+                      continue
+
+                  if columns is None:
+                      continue
+
+                  if len(cells) <= max(columns.values()):
+                      continue
+
+                  if not re.fullmatch(
+                      r"\d{1,2}/\d{1,2}",
+                      values[0]
+                  ):
+                      continue
+
+                  game_key = tuple(values[:5])
+
+                  if game_key in seen:
+                      raise ValueError(
+                          f"Duplicate game: {game_key}"
+                      )
+
+                  lineup = []
+
+                  for order, index in columns.items():
+                      cell = cells[index]
+                      link = cell.find("a")
+
+                      if link is None:
+                          raise ValueError(
+                              f"Missing player link: "
+                              f"{game_key}, {order}"
+                          )
+
+                      name = normalize(
+                          link.get_text(strip=True)
+                      )
+
+                      if not name:
+                          raise ValueError(
+                              "Empty player name"
+                          )
+
+                      lineup.append({
+                          "order": order,
+                          "name": name,
+                          "source_ref": link.get("href")
+                      })
+
+                  seen.add(game_key)
+
+                  games.append({
+                      "game": list(game_key),
+                      "lineup": lineup
+                  })
+
+                  for player in lineup:
+                      counts[player["order"]][
+                          player["name"]
+                      ] += 1
+
+          print("\n=== VALIDATION ===")
+
+          records = sum(
+              len(g["lineup"]) for g in games
+          )
+
+          print("Games:", len(games), "/ 144")
+          print("Records:", records, "/ 1296")
+
+          passed = (
+              len(games) == 144
+              and records == 1296
+          )
+
+          for order in range(1, 10):
+              total = sum(counts[order].values())
+
+              print(
+                  f"Order {order}: "
+                  f"{total} / 144"
+              )
+
+              passed = passed and total == 144
+
+          print(
+              "Validation:",
+              "PASS" if passed else "FAIL"
+          )
+
+          if not passed:
+              raise SystemExit(
+                  "Coverage validation failed"
+              )
+
+          print("\nPHASE 1 STRUCTURAL CHECK: PASS")
           PY
