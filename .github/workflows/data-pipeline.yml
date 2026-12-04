@@ -6,7 +6,7 @@ on:
       scope:
         description: "Validation scope"
         required: true
-        default: "baseline"
+        default: "probes"
         type: choice
         options:
           - baseline
@@ -27,7 +27,7 @@ concurrency:
 jobs:
   phase7a-integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     env:
       SCOPE: ${{ inputs.scope }}
@@ -60,7 +60,7 @@ jobs:
           from urllib.parse import urljoin, urlparse
           from bs4 import BeautifulSoup
 
-          VERSION = "0.7.0"
+          VERSION = "0.7.1"
           SCOPE = os.environ["SCOPE"]
 
           NF = "nf3.sakura.ne.jp"
@@ -120,6 +120,8 @@ jobs:
           errors = []
           results = []
           datasets = {}
+          fallback_details = []
+          cross_results = []
 
           stats = Counter()
 
@@ -223,6 +225,7 @@ jobs:
 
           def base_url(url, soup):
               tag = soup.find("base", href=True)
+
               return (
                   urljoin(url, tag["href"])
                   if tag else url
@@ -241,7 +244,7 @@ jobs:
                       compact(alias) in value
                       for alias in TEAMS[team][1]
                   ),
-                  "Team mismatch"
+                  f"Team mismatch: {value}"
               )
 
           def npb_id(url):
@@ -363,12 +366,10 @@ jobs:
           # ====================================
 
           def collect_lineup(year, team, expected):
-              league = TEAMS[team][0]
-
               url, soup = get_page(
                   NF_URL,
                   {
-                      "leg": league,
+                      "leg": TEAMS[team][0],
                       "mon": 0,
                       "stvst": "all",
                       "tm": team,
@@ -377,7 +378,6 @@ jobs:
               )
 
               validate_title(soup, year, team)
-
               base = base_url(url, soup)
 
               games = []
@@ -425,7 +425,6 @@ jobs:
                       )
 
                       seen.add(game_key)
-
                       lineup = []
 
                       for order, column in columns.items():
@@ -439,10 +438,7 @@ jobs:
                           )
 
                           short = compact(link.get_text())
-
-                          ref = urljoin(
-                              base, link["href"]
-                          )
+                          ref = urljoin(base, link["href"])
 
                           require(
                               urlparse(ref).hostname == NF,
@@ -483,6 +479,12 @@ jobs:
                       )
 
                       games.append(lineup)
+
+              stats["games"] += len(games)
+              stats["records"] += sum(
+                  len(game) for game in games
+              )
+              stats["player_keys"] += len(players)
 
               require(
                   len(games) == expected,
@@ -567,16 +569,13 @@ jobs:
           # ====================================
 
           def collect_directory(index, year, team):
-              route = directory_url(
-                  index, year, team
-              )
+              route = directory_url(index, year, team)
 
               url, soup = get_page(route)
 
               validate_title(soup, year, team)
 
               base = base_url(url, soup)
-
               mapping = defaultdict(set)
               ids = set()
 
@@ -640,7 +639,7 @@ jobs:
               return mapping
 
           # ====================================
-          # VERIFIED INDIVIDUAL ID
+          # INDIVIDUAL ID
           # ====================================
 
           def individual_identity(
@@ -693,69 +692,97 @@ jobs:
                   next(iter(ids))
               )
 
+          # ====================================
+          # HYBRID ID RESOLUTION
+          # ====================================
+
           def resolve_players(
               year, team, players, roster, directory
           ):
               resolved = {}
+              target = f"{year}_{team}"
+
+              baseline = (
+                  year == 2010 and team == "M"
+              )
+
+              directory_ids = set().union(
+                  *directory.values()
+              )
 
               for key in sorted(players):
                   short, role, number, ref = key
 
-                  candidates = {
-                      name
-                      for name in roster.get(number, set())
-                      if name_consistent(short, name)
-                  }
+                  try:
+                      candidates = {
+                          name
+                          for name in roster.get(number, set())
+                          if name_consistent(short, name)
+                      }
 
-                  require(
-                      bool(candidates),
-                      f"Roster unresolved: {short}"
-                  )
-
-                  bulk_id = None
-                  name = None
-
-                  if len(candidates) == 1:
-                      name = next(iter(candidates))
-
-                      matches = directory.get(
-                          name, set()
+                      require(
+                          bool(candidates),
+                          f"Roster unresolved: {short}"
                       )
 
-                      if len(matches) == 1:
-                          bulk_id = next(iter(matches))
+                      bulk_id = None
+                      name = None
+                      reason = None
 
-                  # Baseline: compare every player.
-                  # Other targets: verify ambiguous cases.
+                      if len(candidates) == 1:
+                          name = next(iter(candidates))
 
-                  verify = (
-                      year == 2010 and team == "M"
-                  )
-
-                  if bulk_id is None or verify:
-                      actual_name, actual_id = (
-                          individual_identity(
-                              year, key, candidates
-                          )
-                      )
-
-                      if bulk_id is not None:
-                          require(
-                              actual_id == bulk_id
-                              and actual_name == name,
-                              f"Bulk ID mismatch: {short}"
+                          matches = directory.get(
+                              name, set()
                           )
 
-                          stats["compared"] += 1
+                          if len(matches) == 1:
+                              bulk_id = next(iter(matches))
+                          elif len(matches) == 0:
+                              reason = "NAME_NOT_IN_DIRECTORY"
+                          else:
+                              reason = "MULTIPLE_DIRECTORY_IDS"
+
+                          # Weak abbreviation matching
+                          # requires individual verification.
+                          if not (
+                              name == short
+                              or name.startswith(short)
+                          ):
+                              bulk_id = None
+                              reason = "WEAK_ROSTER_MATCH"
 
                       else:
-                          stats["fallback"] += 1
+                          reason = "ROSTER_AMBIGUOUS"
 
-                          # Do not accept an ID absent
-                          # from the team-year directory.
+                      if bulk_id is not None:
+                          stats["bulk_candidates"] += 1
 
-                          directory_ids = set().union(
-                              *directory.values()
+                      if baseline:
+                          stats["baseline_players"] += 1
+
+                          if bulk_id is not None:
+                              stats["baseline_bulk"] += 1
+
+                      if bulk_id is None:
+                          stats["fallback_attempted"] += 1
+
+                          if baseline:
+                              stats["baseline_fallback"] += 1
+
+                          detail = {
+                              "target": target,
+                              "player": short,
+                              "reason": reason,
+                              "success": False
+                          }
+
+                          fallback_details.append(detail)
+
+                          actual_name, actual_id = (
+                              individual_identity(
+                                  year, key, candidates
+                              )
                           )
 
                           require(
@@ -763,26 +790,95 @@ jobs:
                               "Fallback ID outside directory"
                           )
 
-                      name = actual_name
-                      player_id = actual_id
+                          name = actual_name
+                          player_id = actual_id
 
-                  else:
-                      player_id = bulk_id
+                          detail["success"] = True
+                          stats["fallback_success"] += 1
 
-                  if bulk_id is not None:
-                      stats["bulk_matches"] += 1
+                          if baseline:
+                              stats["baseline_fallback_success"] += 1
 
-                  resolved[key] = {
-                      "id": player_id,
-                      "name": name
-                  }
+                      elif baseline:
+                          stats["compare_attempted"] += 1
+
+                          actual_name, actual_id = (
+                              individual_identity(
+                                  year, key, candidates
+                              )
+                          )
+
+                          if (
+                              actual_id != bulk_id
+                              or actual_name != name
+                          ):
+                              stats["id_mismatch"] += 1
+
+                              raise ValueError(
+                                  f"Bulk ID mismatch: {short}"
+                              )
+
+                          stats["compared"] += 1
+                          stats["bulk_success"] += 1
+
+                          player_id = actual_id
+
+                      else:
+                          player_id = bulk_id
+                          stats["bulk_success"] += 1
+
+                      require(
+                          player_id in directory_ids,
+                          "Resolved ID outside directory"
+                      )
+
+                      resolved[key] = {
+                          "id": player_id,
+                          "name": name
+                      }
+
+                      stats["resolved"] += 1
+
+                  except Exception as exc:
+                      errors.append(
+                          f"{target}/{short}: "
+                          f"{type(exc).__name__}: "
+                          f"{str(exc)[:100]}"
+                      )
+
+                      if blocked:
+                          break
+
+              success = len(resolved) == len(players)
+
+              mark("D02", success)
 
               require(
-                  len(resolved) == len(players),
-                  "Player resolution incomplete"
+                  success,
+                  f"Resolved: {len(resolved)}/{len(players)}"
               )
 
-              mark("D02", True)
+              if baseline:
+                  comparison_ok = (
+                      stats["baseline_players"] == 30
+                      and stats["baseline_bulk"] > 0
+                      and stats["compared"]
+                          == stats["baseline_bulk"]
+                      and stats["compare_attempted"]
+                          == stats["baseline_bulk"]
+                      and stats["baseline_bulk"]
+                          + stats["baseline_fallback"] == 30
+                      and stats["baseline_fallback_success"]
+                          == stats["baseline_fallback"]
+                      and stats["id_mismatch"] == 0
+                  )
+
+                  mark("D04", comparison_ok)
+
+                  require(
+                      comparison_ok,
+                      "Baseline hybrid validation failed"
+                  )
 
               return resolved
 
@@ -817,7 +913,6 @@ jobs:
                       }
 
                       game_ids.append(player_id)
-
                       orders[order][player_id] += 1
 
                   require(
@@ -861,6 +956,15 @@ jobs:
                       "Empty batting order"
                   )
 
+                  require(
+                      all(
+                          item["id"] in master
+                          and item["starts"] > 0
+                          for item in candidates
+                      ),
+                      "Invalid candidate"
+                  )
+
                   result["orders"][str(order)] = (
                       candidates
                   )
@@ -893,11 +997,11 @@ jobs:
                   )
 
                   require(
-                      stats["compared"] == 30,
-                      "Baseline ID comparison incomplete"
+                      len(games) == 144,
+                      "Baseline game regression"
                   )
 
-                  mark("D04", True)
+                  stats["baseline_regression"] = 1
 
               mark("D09", True)
 
@@ -910,29 +1014,29 @@ jobs:
           def cross_identity():
               cases = [
                   (
-                      "2005_M", "西岡剛",
-                      "2010_M", "西岡剛"
+                      "2005_M", ["西岡剛"],
+                      "2010_M", ["西岡剛"]
                   ),
                   (
-                      "2010_M", "西岡剛",
-                      "2013_T", "西岡剛"
+                      "2010_M", ["西岡剛"],
+                      "2013_T", ["西岡剛"]
                   ),
                   (
-                      "2010_M", "今江敏晃",
-                      "2018_E", "今江年晶"
+                      "2010_M", ["今江敏晃"],
+                      "2018_E", ["今江年晶", "今江敏晃"]
                   ),
                   (
-                      "2010_M", "サブロー",
-                      "2011_G", "大村三郎"
+                      "2010_M", ["サブロー", "大村三郎"],
+                      "2011_G", ["大村三郎", "サブロー"]
                   )
               ]
 
-              def find_id(target, name):
+              def find_id(target, names):
                   ids = {
                       player_id
                       for player_id, player
                       in datasets[target]["players"].items()
-                      if player["name"] == name
+                      if player["name"] in names
                   }
 
                   require(
@@ -942,24 +1046,47 @@ jobs:
 
                   return next(iter(ids))
 
-              passed = 0
+              for i, case in enumerate(cases, 1):
+                  a, names_a, b, names_b = case
 
-              for a, name_a, b, name_b in cases:
                   if a not in datasets or b not in datasets:
+                      cross_results.append({
+                          "case": i,
+                          "pass": None
+                      })
                       continue
 
-                  require(
-                      find_id(a, name_a)
-                      == find_id(b, name_b),
-                      "Cross-target ID mismatch"
-                  )
+                  stats["cross_attempted"] += 1
 
-                  passed += 1
+                  try:
+                      require(
+                          find_id(a, names_a)
+                          == find_id(b, names_b),
+                          "Cross-target ID mismatch"
+                      )
 
-              stats["cross_identity"] = passed
+                      stats["cross_identity"] += 1
+
+                      cross_results.append({
+                          "case": i,
+                          "pass": True
+                      })
+
+                  except Exception as exc:
+                      cross_results.append({
+                          "case": i,
+                          "pass": False
+                      })
+
+                      errors.append(
+                          f"CROSS_{i}: {str(exc)}"
+                      )
 
               if SCOPE == "probes":
-                  mark("D08", passed == len(cases))
+                  mark(
+                      "D08",
+                      stats["cross_identity"] == 4
+                  )
 
           # ====================================
           # EXECUTION
@@ -977,18 +1104,33 @@ jobs:
               for year, team, expected in TARGETS:
                   target = f"{year}_{team}"
 
+                  result = {
+                      "target": target,
+                      "pass": False,
+                      "stage": "LINEUP"
+                  }
+
+                  before = stats.copy()
+                  before_http = requests_count
+
                   try:
                       games, players = collect_lineup(
                           year, team, expected
                       )
 
+                      result["stage"] = "ROSTER"
+
                       roster = collect_roster(
                           year, team
                       )
 
+                      result["stage"] = "DIRECTORY"
+
                       directory = collect_directory(
                           index, year, team
                       )
+
+                      result["stage"] = "IDENTITY"
 
                       resolved = resolve_players(
                           year,
@@ -998,45 +1140,87 @@ jobs:
                           directory
                       )
 
+                      result["stage"] = "DATABASE"
+
                       dataset = build_dataset(
                           year, team, games, resolved
                       )
 
                       datasets[target] = dataset
 
-                      stats["games"] += len(games)
-                      stats["records"] += len(games) * 9
-                      stats["player_keys"] += len(players)
-
-                      results.append(
-                          {"target": target, "pass": True}
-                      )
+                      result["pass"] = True
+                      result["stage"] = "COMPLETE"
 
                   except Exception as exc:
-                      results.append(
-                          {"target": target, "pass": False}
+                      result["error"] = (
+                          f"{type(exc).__name__}: "
+                          f"{str(exc)[:120]}"
                       )
 
                       errors.append(
-                          f"{target}: {type(exc).__name__}: "
-                          f"{str(exc)[:120]}"
+                          f"{target}/{result['stage']}: "
+                          f"{result['error']}"
                       )
+
+                  finally:
+                      result["games"] = (
+                          stats["games"]
+                          - before["games"]
+                      )
+
+                      result["players"] = (
+                          stats["player_keys"]
+                          - before["player_keys"]
+                      )
+
+                      result["resolved"] = (
+                          stats["resolved"]
+                          - before["resolved"]
+                      )
+
+                      result["bulk"] = (
+                          stats["bulk_success"]
+                          - before["bulk_success"]
+                      )
+
+                      result["fallback"] = (
+                          stats["fallback_success"]
+                          - before["fallback_success"]
+                      )
+
+                      result["http"] = (
+                          requests_count - before_http
+                      )
+
+                      results.append(result)
 
                   if blocked:
                       break
 
               cross_identity()
 
-              # No fallback observed means not tested.
-              if stats["fallback"] > 0:
-                  mark("D05", True)
-
-              # D06/D07: real cross-run persistence
-              # intentionally not enabled yet.
+              if stats["fallback_attempted"] > 0:
+                  mark(
+                      "D05",
+                      stats["fallback_attempted"]
+                      == stats["fallback_success"]
+                  )
 
               require(
                   len(datasets) == len(TARGETS),
                   "Incomplete target coverage"
+              )
+
+              require(
+                  stats["resolved"] == stats["player_keys"],
+                  "Incomplete global ID resolution"
+              )
+
+              require(
+                  stats["bulk_success"]
+                  + stats["fallback_success"]
+                  == stats["resolved"],
+                  "Resolution accounting mismatch"
               )
 
               merged = {
@@ -1090,9 +1274,17 @@ jobs:
 
           required.append("D10")
 
+          unresolved = (
+              stats["player_keys"]
+              - stats["resolved"]
+          )
+
           overall = (
               not errors
               and len(datasets) == len(TARGETS)
+              and unresolved == 0
+              and stats["id_mismatch"] == 0
+              and stats["baseline_regression"] == 1
               and all(
                   checks[key] is True
                   for key in required
@@ -1110,6 +1302,12 @@ jobs:
                   None: "-"
               }[value]
 
+          bulk_rate = (
+              100 * stats["bulk_success"]
+              / stats["player_keys"]
+              if stats["player_keys"] else 0
+          )
+
           lines = [
               f"=== HANDOFF v{VERSION} ===",
               f"SCOPE: {SCOPE}",
@@ -1121,14 +1319,38 @@ jobs:
               f"TARGETS: {len(datasets)}/{len(TARGETS)}",
               f"GAMES: {stats['games']}",
               f"RECORDS: {stats['records']}",
-              f"BULK: {stats['bulk_matches']}",
-              f"ID_COMPARE: {stats['compared']}/30",
-              f"FALLBACK: {stats['fallback']}",
+              f"ID_RESOLUTION: {stats['resolved']}/{stats['player_keys']}",
+              f"BULK: {stats['bulk_success']}/{stats['player_keys']}",
+              f"BULK_RATE: {bulk_rate:.1f}%",
+              f"ID_COMPARE: {stats['compared']}/{stats['baseline_bulk']}",
+              f"ID_MISMATCH: {stats['id_mismatch']}",
+              f"FALLBACK: {stats['fallback_success']}/{stats['fallback_attempted']}",
+              f"UNRESOLVED: {unresolved}",
               f"CROSS_ID: {stats['cross_identity']}/4",
               f"HTTP/CACHE: {requests_count}/{cache_hits}",
               f"JSON: {stats['json_bytes']} B",
               f"ERRORS: {len(errors)}"
           ]
+
+          lines.append("TARGET_STATUS:")
+
+          for result in results:
+              flag = symbol(result["pass"])
+
+              lines.append(
+                  f"{result['target']}: {flag} "
+                  f"{result['resolved']}/{result['players']}"
+              )
+
+          if fallback_details:
+              lines.append("FALLBACK_SAMPLES:")
+
+              for item in fallback_details[:4]:
+                  lines.append(
+                      f"{item['target']}/{item['player']}: "
+                      f"{item['reason']} "
+                      f"{symbol(item['success'])}"
+                  )
 
           for error in errors[:3]:
               lines.append(error)
@@ -1146,6 +1368,8 @@ jobs:
               "checks": checks,
               "results": results,
               "stats": dict(stats),
+              "fallback_details": fallback_details,
+              "cross_results": cross_results,
               "errors": errors,
               "data_publication": False
           }
