@@ -2,14 +2,26 @@ name: NPB Data Pipeline
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: "Collection scope"
+        required: true
+        default: "lotte"
+        type: choice
+        options:
+          - lotte
+          - all_teams
 
 permissions:
   contents: read
 
 jobs:
-  phase1-data-validation:
+  phase2-data-validation:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
+
+    env:
+      COLLECTION_SCOPE: ${{ inputs.scope || 'lotte' }}
 
     steps:
       - name: Setup Python
@@ -21,354 +33,606 @@ jobs:
         run: |
           python -m pip install requests beautifulsoup4
 
-      - name: Inspect and validate lineup data
+      - name: Collect and validate lineup data
         run: |
           python - <<'PY'
-          import requests
+          import os
           import re
           import json
+          import time
           import unicodedata
 
+          import requests
+
           from collections import Counter, defaultdict
-          from urllib.parse import urljoin
+          from urllib.parse import urljoin, urlparse
           from pathlib import Path
           from bs4 import BeautifulSoup
 
+          # ========================================
+          # CONFIGURATION
+          # ========================================
+
           YEAR = 2010
-          TEAM = "M"
-          TEAM_NAME = "千葉ロッテマリーンズ"
           EXPECTED_GAMES = 144
-          EXPECTED_RECORDS = EXPECTED_GAMES * 9
+          REQUEST_INTERVAL = 5
+
+          SCOPE = os.environ.get(
+              "COLLECTION_SCOPE", "lotte"
+          )
 
           URL = (
               "https://nf3.sakura.ne.jp/php/"
               "stat_disp/stat_disp.php"
           )
 
-          params = {
-              "leg": 1,
-              "mon": 0,
-              "stvst": "all",
-              "tm": TEAM,
-              "y": YEAR,
-          }
+          TEAMS = [
+              (0, "G", "読売ジャイアンツ"),
+              (0, "T", "阪神タイガース"),
+              (0, "D", "中日ドラゴンズ"),
+              (0, "S", "東京ヤクルトスワローズ"),
+              (0, "C", "広島東洋カープ"),
+              (0, "YB", "横浜ベイスターズ"),
+              (1, "H", "福岡ソフトバンクホークス"),
+              (1, "L", "埼玉西武ライオンズ"),
+              (1, "M", "千葉ロッテマリーンズ"),
+              (1, "F", "北海道日本ハムファイターズ"),
+              (1, "Bs", "オリックス・バファローズ"),
+              (1, "E", "東北楽天ゴールデンイーグルス"),
+          ]
 
-          print("=== PHASE 1 ===")
-          print("Target:", YEAR, TEAM_NAME)
+          if SCOPE == "lotte":
+              targets = [
+                  t for t in TEAMS if t[1] == "M"
+              ]
+          elif SCOPE == "all_teams":
+              targets = TEAMS
+          else:
+              raise ValueError(
+                  f"Unknown scope: {SCOPE}"
+              )
 
-          response = requests.get(
-              URL,
-              params=params,
-              timeout=30
-          )
+          print("=== PHASE 2 ===")
+          print("Year:", YEAR)
+          print("Scope:", SCOPE)
+          print("Target teams:", len(targets))
 
-          response.raise_for_status()
-          response.encoding = response.apparent_encoding
-
-          print("HTTP status:", response.status_code)
-          print("URL:", response.url)
-
-          soup = BeautifulSoup(
-              response.text,
-              "html.parser"
-          )
+          session = requests.Session()
 
           def normalize(text):
               return unicodedata.normalize(
                   "NFKC", text
               ).strip()
 
-          tables = soup.find_all("table")
-          print("Tables found:", len(tables))
+          # ========================================
+          # COLLECT ONE TEAM
+          # ========================================
 
-          games = []
-          counts = {
-              i: Counter()
-              for i in range(1, 10)
-          }
-          seen = set()
+          def collect_team(league, team, team_name):
 
-          for table in tables:
-              rows = table.find_all("tr")
-              columns = None
+              params = {
+                  "leg": league,
+                  "mon": 0,
+                  "stvst": "all",
+                  "tm": team,
+                  "y": YEAR,
+              }
 
-              for row in rows:
-                  cells = row.find_all(
-                      ["td", "th"],
-                      recursive=False
+              print(f"\n=== TEAM {team} ===")
+              print("Team name:", team_name)
+
+              response = session.get(
+                  URL,
+                  params=params,
+                  timeout=30
+              )
+
+              response.raise_for_status()
+              response.encoding = (
+                  response.apparent_encoding
+              )
+
+              print("HTTP status:", response.status_code)
+              print("URL:", response.url)
+
+              soup = BeautifulSoup(
+                  response.text,
+                  "html.parser"
+              )
+
+              title = normalize(
+                  soup.title.get_text(" ", strip=True)
+              ) if soup.title else ""
+
+              print("Page title:", title)
+
+              expected_labels = {
+                  "G": ["巨人", "読売"],
+                  "T": ["阪神"],
+                  "D": ["中日"],
+                  "S": ["ヤクルト"],
+                  "C": ["広島"],
+                  "YB": ["横浜"],
+                  "H": ["ソフトバンク"],
+                  "L": ["西武"],
+                  "M": ["ロッテ"],
+                  "F": ["日本ハム"],
+                  "Bs": ["オリックス"],
+                  "E": ["楽天"],
+              }
+
+              if str(YEAR) not in title:
+                  raise ValueError(
+                      f"Unexpected year in title: {title}"
                   )
 
-                  values = [
-                      normalize(
-                          c.get_text(" ", strip=True)
-                      )
-                      for c in cells
-                  ]
+              if not any(
+                  label in title
+                  for label in expected_labels[team]
+              ):
+                  raise ValueError(
+                      f"Unexpected team in title: {title}"
+                  )
 
-                  if all(
-                      f"{i}番" in values
-                      for i in range(1, 10)
-                  ):
-                      columns = {
-                          i: values.index(f"{i}番")
+              tables = soup.find_all("table")
+
+              print("Tables found:", len(tables))
+
+              games = []
+              seen_games = set()
+              grouped = defaultdict(Counter)
+              name_to_refs = defaultdict(set)
+              ref_to_names = defaultdict(set)
+
+              for table in tables:
+
+                  columns = None
+
+                  for row in table.find_all("tr"):
+
+                      cells = row.find_all(
+                          ["td", "th"],
+                          recursive=False
+                      )
+
+                      values = [
+                          normalize(
+                              c.get_text(" ", strip=True)
+                          )
+                          for c in cells
+                      ]
+
+                      if all(
+                          f"{i}番" in values
                           for i in range(1, 10)
-                      }
-                      continue
+                      ):
+                          columns = {
+                              i: values.index(f"{i}番")
+                              for i in range(1, 10)
+                          }
+                          continue
 
-                  if columns is None:
-                      continue
+                      if columns is None:
+                          continue
 
-                  if len(cells) <= max(columns.values()):
-                      continue
+                      if len(cells) <= max(
+                          columns.values()
+                      ):
+                          continue
 
-                  if not re.fullmatch(
-                      r"\d{1,2}/\d{1,2}",
-                      values[0]
-                  ):
-                      continue
+                      if not re.fullmatch(
+                          r"\d{1,2}/\d{1,2}",
+                          values[0]
+                      ):
+                          continue
 
-                  game_key = tuple(values[:5])
+                      game_key = tuple(values[:5])
 
-                  if game_key in seen:
-                      raise ValueError(
-                          f"Duplicate game: {game_key}"
-                      )
-
-                  lineup = []
-
-                  for order, index in columns.items():
-                      cell = cells[index]
-                      link = cell.find("a")
-
-                      if link is None:
+                      if game_key in seen_games:
                           raise ValueError(
-                              f"Missing player link: "
-                              f"{game_key}, {order}"
+                              f"Duplicate game: {game_key}"
                           )
 
-                      name = normalize(
-                          link.get_text(strip=True)
-                      )
+                      lineup = []
+                      game_refs = set()
 
-                      if not name:
-                          raise ValueError(
-                              "Empty player name"
+                      for order, index in columns.items():
+
+                          cell = cells[index]
+                          link = cell.find("a")
+
+                          if link is None:
+                              raise ValueError(
+                                  f"Missing player link: "
+                                  f"{game_key}, {order}"
+                              )
+
+                          name = normalize(
+                              link.get_text(strip=True)
                           )
 
-                      lineup.append({
-                          "order": order,
-                          "name": name,
-                          "source_ref": link.get("href")
+                          href = link.get("href")
+
+                          if not name or not href:
+                              raise ValueError(
+                                  "Missing player data"
+                              )
+
+                          ref = urljoin(
+                              response.url, href
+                          )
+
+                          parsed = urlparse(ref)
+
+                          if (
+                              parsed.scheme not in
+                              ("http", "https")
+                              or not parsed.netloc
+                          ):
+                              raise ValueError(
+                                  f"Invalid reference: {ref}"
+                              )
+
+                          if ref in game_refs:
+                              raise ValueError(
+                                  f"Duplicate player: "
+                                  f"{game_key}, {name}"
+                              )
+
+                          game_refs.add(ref)
+
+                          name_to_refs[name].add(ref)
+                          ref_to_names[ref].add(name)
+
+                          grouped[order][
+                              (name, ref)
+                          ] += 1
+
+                          lineup.append({
+                              "order": order,
+                              "name": name,
+                              "source_ref": ref
+                          })
+
+                      if len(lineup) != 9:
+                          raise ValueError(
+                              "Invalid lineup size"
+                          )
+
+                      seen_games.add(game_key)
+
+                      games.append({
+                          "game": list(game_key),
+                          "lineup": lineup
                       })
 
-                  seen.add(game_key)
+              # ====================================
+              # VALIDATE COVERAGE
+              # ====================================
 
-                  games.append({
-                      "game": list(game_key),
-                      "lineup": lineup
-                  })
-
-                  for player in lineup:
-                      counts[player["order"]][
-                          player["name"]
-                      ] += 1
-
-          print("\n=== VALIDATION ===")
-
-          records = sum(
-              len(g["lineup"]) for g in games
-          )
-
-          print(
-              "Games:",
-              len(games),
-              "/",
-              EXPECTED_GAMES
-          )
-
-          print(
-              "Records:",
-              records,
-              "/",
-              EXPECTED_RECORDS
-          )
-
-          passed = (
-              len(games) == EXPECTED_GAMES
-              and records == EXPECTED_RECORDS
-          )
-
-          for order in range(1, 10):
-              total = sum(counts[order].values())
+              records = sum(
+                  len(g["lineup"]) for g in games
+              )
 
               print(
-                  f"Order {order}: "
-                  f"{total} / {EXPECTED_GAMES}"
+                  "Games:",
+                  len(games),
+                  "/",
+                  EXPECTED_GAMES
               )
 
-              passed = (
-                  passed
-                  and total == EXPECTED_GAMES
+              print(
+                  "Records:",
+                  records,
+                  "/",
+                  EXPECTED_GAMES * 9
               )
+
+              if len(games) != EXPECTED_GAMES:
+                  raise ValueError(
+                      f"Game coverage mismatch: {team}"
+                  )
+
+              if records != EXPECTED_GAMES * 9:
+                  raise ValueError(
+                      f"Record coverage mismatch: {team}"
+                  )
+
+              # ====================================
+              # AGGREGATE
+              # ====================================
+
+              result = {
+                  "year": YEAR,
+                  "team": team,
+                  "team_name": team_name,
+                  "games": len(games),
+                  "source_url": response.url,
+                  "orders": {}
+              }
+
+              for order in range(1, 10):
+
+                  candidates = []
+
+                  for (name, ref), starts in sorted(
+                      grouped[order].items(),
+                      key=lambda x: (-x[1], x[0])
+                  ):
+
+                      candidates.append({
+                          "name": name,
+                          "source_ref": ref,
+                          "starts": starts
+                      })
+
+                  total = sum(
+                      p["starts"] for p in candidates
+                  )
+
+                  if total != EXPECTED_GAMES:
+                      raise ValueError(
+                          f"Order mismatch: "
+                          f"{team}, {order}, {total}"
+                      )
+
+                  result["orders"][str(order)] = (
+                      candidates
+                  )
+
+                  print(
+                      f"Order {order}: "
+                      f"{len(candidates)} candidates, "
+                      f"{total} starts"
+                  )
+
+              print("Unique names:", len(name_to_refs))
+              print("Unique references:", len(ref_to_names))
+
+              name_conflicts = {
+                  n: sorted(r)
+                  for n, r in name_to_refs.items()
+                  if len(r) > 1
+              }
+
+              ref_conflicts = {
+                  r: sorted(n)
+                  for r, n in ref_to_names.items()
+                  if len(n) > 1
+              }
+
+              print(
+                  "Local name conflicts:",
+                  len(name_conflicts)
+              )
+
+              print(
+                  "Local reference conflicts:",
+                  len(ref_conflicts)
+              )
+
+              if name_conflicts or ref_conflicts:
+                  print("IDENTITY REVIEW REQUIRED")
+                  print(json.dumps(
+                      name_conflicts,
+                      ensure_ascii=False
+                  ))
+                  print(json.dumps(
+                      ref_conflicts,
+                      ensure_ascii=False
+                  ))
+
+              print("TEAM STRUCTURAL CHECK: PASS")
+
+              return result, name_to_refs, ref_to_names
+
+          # ========================================
+          # EXECUTE COLLECTION
+          # ========================================
+
+          results = {}
+          failures = {}
+
+          global_names = defaultdict(set)
+          global_refs = defaultdict(set)
+
+          for index, (league, team, team_name) in enumerate(
+              targets
+          ):
+
+              if index > 0:
+                  time.sleep(REQUEST_INTERVAL)
+
+              try:
+
+                  result, names, refs = collect_team(
+                      league, team, team_name
+                  )
+
+                  results[team] = result
+
+                  for name, values in names.items():
+                      global_names[name].update(values)
+
+                  for ref, values in refs.items():
+                      global_refs[ref].update(values)
+
+              except requests.RequestException as exc:
+
+                  failures[team] = str(exc)
+
+                  print(
+                      f"NETWORK ERROR: {team}: {exc}"
+                  )
+
+                  print(
+                      "Stopping further requests"
+                  )
+
+                  break
+
+              except Exception as exc:
+
+                  failures[team] = str(exc)
+
+                  print(
+                      f"TEAM FAILED: {team}: {exc}"
+                  )
+
+          # ========================================
+          # PLAYER REFERENCE ANALYSIS
+          # ========================================
+
+          print("\n=== PLAYER REFERENCE ANALYSIS ===")
+
+          print("Unique short names:", len(global_names))
+          print("Unique source refs:", len(global_refs))
+
+          print("\n=== REFERENCE SAMPLES ===")
+
+          for ref, names in sorted(
+              global_refs.items()
+          )[:15]:
+
+              print(
+                  f"{', '.join(sorted(names))}: {ref}"
+              )
+
+          print("\n=== SELECTED PLAYER REFERENCES ===")
+
+          for name in [
+              "西岡",
+              "今江",
+              "井口",
+              "福浦",
+              "サブロー",
+              "荻野貴",
+              "金泰均",
+          ]:
+
+              for ref in sorted(
+                  global_names.get(name, set())
+              ):
+
+                  print(f"{name}: {ref}")
+
+          global_name_conflicts = {
+              name: sorted(refs)
+              for name, refs in global_names.items()
+              if len(refs) > 1
+          }
+
+          global_ref_conflicts = {
+              ref: sorted(names)
+              for ref, names in global_refs.items()
+              if len(names) > 1
+          }
+
+          print("\n=== GLOBAL IDENTITY REVIEW ===")
 
           print(
-              "Validation:",
-              "PASS" if passed else "FAIL"
+              "Shared short names:",
+              len(global_name_conflicts)
+          )
+
+          print(
+              "References with multiple names:",
+              len(global_ref_conflicts)
+          )
+
+          for name, refs in sorted(
+              global_name_conflicts.items()
+          )[:10]:
+
+              print(f"Name: {name}")
+
+              for ref in refs:
+                  print(f"  {ref}")
+
+          # ========================================
+          # GENERATE YEAR DATA
+          # ========================================
+
+          total_games = sum(
+              t["games"] for t in results.values()
+          )
+
+          total_records = sum(
+              p["starts"]
+              for t in results.values()
+              for candidates in t["orders"].values()
+              for p in candidates
+          )
+
+          combinations = sum(
+              len(t["orders"])
+              for t in results.values()
+          )
+
+          expected_teams = len(targets)
+          expected_games = (
+              expected_teams * EXPECTED_GAMES
+          )
+
+          expected_records = expected_games * 9
+          expected_combinations = expected_teams * 9
+
+          print("\n=== FINAL SUMMARY ===")
+
+          print(
+              f"Teams: {len(results)} / "
+              f"{expected_teams}"
+          )
+
+          print(
+              f"Games: {total_games} / "
+              f"{expected_games}"
+          )
+
+          print(
+              f"Records: {total_records} / "
+              f"{expected_records}"
+          )
+
+          print(
+              f"Combinations: {combinations} / "
+              f"{expected_combinations}"
+          )
+
+          print("Failed teams:", len(failures))
+
+          for team, reason in failures.items():
+              print(f"  {team}: {reason}")
+
+          passed = (
+              not failures
+              and len(results) == expected_teams
+              and total_games == expected_games
+              and total_records == expected_records
+              and combinations == expected_combinations
           )
 
           if not passed:
               raise SystemExit(
-                  "Coverage validation failed"
+                  "PHASE 2 STRUCTURAL CHECK: FAIL"
               )
-
-          print("\nPHASE 1 STRUCTURAL CHECK: PASS")
-
-          # ========================================
-          # PHASE 1-B: PLAYER IDENTITY CHECK
-          # ========================================
-
-          name_to_refs = defaultdict(set)
-          ref_to_names = defaultdict(set)
-          grouped = defaultdict(Counter)
-
-          for game in games:
-              for player in game["lineup"]:
-                  name = player["name"]
-                  href = player["source_ref"]
-
-                  if not href:
-                      raise ValueError(
-                          f"Missing reference: {name}"
-                      )
-
-                  ref = urljoin(response.url, href)
-
-                  name_to_refs[name].add(ref)
-                  ref_to_names[ref].add(name)
-
-                  grouped[player["order"]][
-                      (name, ref)
-                  ] += 1
-
-          print("\n=== PLAYER IDENTITY CHECK ===")
-          print("Unique names:", len(name_to_refs))
-          print("Unique references:", len(ref_to_names))
-
-          name_conflicts = {
-              name: sorted(refs)
-              for name, refs in name_to_refs.items()
-              if len(refs) > 1
-          }
-
-          ref_conflicts = {
-              ref: sorted(names)
-              for ref, names in ref_to_names.items()
-              if len(names) > 1
-          }
-
-          print(
-              "Name conflicts:",
-              len(name_conflicts)
-          )
-
-          print(
-              "Reference conflicts:",
-              len(ref_conflicts)
-          )
-
-          print(
-              "Name conflict details:",
-              json.dumps(
-                  name_conflicts,
-                  ensure_ascii=False
-              )
-          )
-
-          print(
-              "Reference conflict details:",
-              json.dumps(
-                  ref_conflicts,
-                  ensure_ascii=False
-              )
-          )
-
-          identity_passed = (
-              not name_conflicts
-              and not ref_conflicts
-          )
-
-          print(
-              "Identity consistency:",
-              "PASS" if identity_passed else "REVIEW REQUIRED"
-          )
-
-          # ========================================
-          # PHASE 1-C: AGGREGATION
-          # ========================================
-
-          result = {
-              "year": YEAR,
-              "team": TEAM,
-              "team_name": TEAM_NAME,
-              "games": len(games),
-              "source_url": response.url,
-              "identity_consistency_passed": identity_passed,
-              "orders": {}
-          }
-
-          candidate_counts = {}
-
-          for order in range(1, 10):
-              candidates = []
-
-              print(f"\n=== ORDER {order} ===")
-
-              sorted_players = sorted(
-                  grouped[order].items(),
-                  key=lambda x: (-x[1], x[0])
-              )
-
-              for (name, ref), starts in sorted_players:
-                  candidates.append({
-                      "name": name,
-                      "source_ref": ref,
-                      "starts": starts
-                  })
-
-                  print(f"{name}: {starts}")
-
-              result["orders"][str(order)] = candidates
-
-              candidate_counts[order] = len(candidates)
-
-              total = sum(
-                  p["starts"]
-                  for p in candidates
-              )
-
-              if total != EXPECTED_GAMES:
-                  raise ValueError(
-                      f"Aggregation mismatch: "
-                      f"order={order}, total={total}"
-                  )
-
-              print("Candidates:", len(candidates))
-              print("Total starts:", total)
-
-          # ========================================
-          # JSON GENERATION
-          # ========================================
-
-          print("\n=== JSON GENERATION ===")
 
           output = Path("output")
           output.mkdir(exist_ok=True)
 
-          path = output / f"{YEAR}_{TEAM}.json"
+          dataset = {
+              "schema_version": 1,
+              "year": YEAR,
+              "scope": SCOPE,
+              "identity_status": "provisional",
+              "teams": results
+          }
+
+          path = output / f"{YEAR}.json"
 
           path.write_text(
               json.dumps(
-                  result,
+                  dataset,
                   ensure_ascii=False,
                   indent=2
               ),
@@ -379,42 +643,17 @@ jobs:
               path.read_text(encoding="utf-8")
           )
 
-          if restored != result:
+          if restored != dataset:
               raise ValueError(
                   "JSON round-trip failed"
               )
 
+          print("\n=== JSON GENERATION ===")
           print("Output file:", path)
           print("JSON size:", path.stat().st_size)
           print("JSON round-trip: PASS")
 
-          # ========================================
-          # FINAL SUMMARY
-          # ========================================
-
-          print("\n=== FINAL SUMMARY ===")
-          print("Year:", YEAR)
-          print("Team:", TEAM_NAME)
-          print("Games:", len(games))
-          print("Starting records:", records)
-          print("Unique player names:", len(name_to_refs))
-          print("Unique references:", len(ref_to_names))
-          print("Name conflicts:", len(name_conflicts))
-          print("Reference conflicts:", len(ref_conflicts))
-
-          for order, count in candidate_counts.items():
-              print(
-                  f"Order {order} candidates: {count}"
-              )
-
-          print("Structural validation: PASS")
-          print("Aggregation validation: PASS")
-          print("JSON validation: PASS")
-
-          if not identity_passed:
-              raise SystemExit(
-                  "Player identity review required"
-              )
-
-          print("\nPHASE 1 COMPLETE: PASS")
+          print("\nPHASE 2 STRUCTURAL CHECK: PASS")
+          print("CROSS-YEAR IDENTITY: NOT VALIDATED")
+          print("DATA PUBLICATION: DISABLED")
           PY
