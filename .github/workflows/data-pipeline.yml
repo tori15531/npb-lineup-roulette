@@ -1,0 +1,37 @@
+name: NPB Data Pipeline
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  environment-check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Check Python
+        run: python --version
+
+      - name: Install dependencies
+        run: |
+          python -m pip install requests beautifulsoup4 lxml pandas
+
+      - name: Environment test
+        run: |
+          python - <<'PY'
+          import requests
+          import bs4
+          import lxml
+          import pandas
+
+          print("Python environment: OK")
+          print("Dependencies: OK")
+          print("NPB Data Pipeline: READY")
+          PY
