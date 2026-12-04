@@ -2,30 +2,6 @@ name: NPB Data Pipeline
 
 on:
   workflow_dispatch:
-    inputs:
-      year:
-        description: "Target year"
-        required: true
-        default: "2010"
-        type: string
-      team:
-        description: "Target team"
-        required: true
-        default: "M"
-        type: choice
-        options:
-          - M
-          - G
-          - T
-          - D
-          - S
-          - C
-          - YB
-          - H
-          - L
-          - F
-          - Bs
-          - E
 
 permissions:
   contents: read
@@ -35,13 +11,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  phase6a-database-build:
+  phase6b-batch-foundation:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
 
     env:
-      TARGET_YEAR: ${{ inputs.year }}
-      TARGET_TEAM: ${{ inputs.team }}
       PYTHONUNBUFFERED: "1"
 
     steps:
@@ -50,62 +24,44 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies
-        run: |
-          python -m pip install requests beautifulsoup4
-
-      - name: Build and validate game database
+      - name: Validate batch foundation
         run: |
           python - <<'PY'
           import os
-          import re
+          import sys
           import json
-          import time
           import hashlib
-          import unicodedata
-
-          import requests
+          import subprocess
 
           from pathlib import Path
-          from collections import Counter, defaultdict
-          from urllib.parse import urljoin, urlparse
-          from bs4 import BeautifulSoup
 
-          VERSION = "0.6.0"
-          YEAR = int(os.environ["TARGET_YEAR"])
-          TEAM = os.environ["TARGET_TEAM"]
+          VERSION = "0.6.1"
 
-          HOST = "nf3.sakura.ne.jp"
+          ROOT = Path("output")
+          ROOT.mkdir(exist_ok=True)
 
-          BASE_URL = (
-              "https://nf3.sakura.ne.jp/php/"
-              "stat_disp/stat_disp.php"
-          )
+          STATE = ROOT / "test_state"
+          STATE.mkdir(exist_ok=True)
 
-          REQUEST_INTERVAL = 5
-          MAX_REQUESTS = 80
+          CACHE = STATE / "cache"
+          CACHE.mkdir(exist_ok=True)
 
-          TEAMS = {
-              "G": (0, ["巨人", "読売", "ジャイアンツ"]),
-              "T": (0, ["阪神"]),
-              "D": (0, ["中日"]),
-              "S": (0, ["ヤクルト"]),
-              "C": (0, ["広島"]),
-              "YB": (0, ["横浜"]),
-              "H": (1, ["ソフトバンク"]),
-              "L": (1, ["西武"]),
-              "M": (1, ["ロッテ"]),
-              "F": (1, ["日本ハム"]),
-              "Bs": (1, ["オリックス"]),
-              "E": (1, ["楽天"]),
-          }
+          CHECKPOINT = STATE / "checkpoint.json"
+
+          TEAMS = [
+              "G", "T", "D", "S", "C", "YB",
+              "H", "L", "M", "F", "Bs", "E"
+          ]
+
+          YEARS = list(range(2005, 2026))
+
+          TARGETS = [
+              f"{year}_{team}"
+              for year in YEARS
+              for team in TEAMS
+          ]
 
           checks = {
-              f"AC{i:02d}": None
-              for i in range(1, 21)
-          }
-
-          diagnostics = {
               f"D{i:02d}": None
               for i in range(1, 11)
           }
@@ -113,1158 +69,508 @@ jobs:
           errors = []
           observations = {}
 
-          request_count = 0
-          cache_hits = 0
-          network_blocked = False
-
-          session = requests.Session()
-
-          output = Path("output")
-          output.mkdir(exist_ok=True)
-
-          cache_dir = Path(".npb-local-cache")
-          cache_dir.mkdir(exist_ok=True)
-
-          # ========================================
-          # UTILITIES
-          # ========================================
-
-          def normalize(value):
-              return unicodedata.normalize(
-                  "NFKC", value
-              ).strip()
-
-          def compact(value):
-              return re.sub(
-                  r"\s+", "", normalize(value)
-              )
-
-          def add_error(
-              check, target, code, detail=""
-          ):
-
-              errors.append({
-                  "check": check,
-                  "target": target,
-                  "code": code,
-                  "detail": str(detail)[:160]
-              })
-
-          def ac(key, value):
-
-              if checks[key] is False:
-                  return
-
-              checks[key] = value
-
           def require(condition, message):
-
               if not condition:
                   raise ValueError(message)
 
-          def cache_path(url):
-
-              digest = hashlib.sha256(
-                  url.encode("utf-8")
-              ).hexdigest()
-
-              return cache_dir / f"{digest}.json"
-
-          # ========================================
-          # HTTP CLIENT
-          # ========================================
-
-          def get_page(url, params=None):
-
-              global request_count
-              global cache_hits
-              global network_blocked
-
-              request_url = requests.Request(
-                  "GET",
-                  url,
-                  params=params
-              ).prepare().url
-
-              parsed = urlparse(request_url)
-
-              require(
-                  parsed.scheme == "https"
-                  and parsed.hostname == HOST,
-                  "Unexpected request URL"
-              )
-
-              path = cache_path(request_url)
-
-              if path.exists():
-
-                  try:
-
-                      cached = json.loads(
-                          path.read_text(
-                              encoding="utf-8"
-                          )
-                      )
-
-                      require(
-                          cached["url"] == request_url,
-                          "Cache URL mismatch"
-                      )
-
-                      require(
-                          cached["sha256"]
-                          == hashlib.sha256(
-                              cached["html"].encode(
-                                  "utf-8"
-                              )
-                          ).hexdigest(),
-                          "Cache checksum mismatch"
-                      )
-
-                      cache_hits += 1
-
-                      return (
-                          request_url,
-                          BeautifulSoup(
-                              cached["html"],
-                              "html.parser"
-                          )
-                      )
-
-                  except Exception:
-
-                      path.unlink(missing_ok=True)
-
-              require(
-                  not network_blocked,
-                  "Further requests disabled"
-              )
-
-              require(
-                  request_count < MAX_REQUESTS,
-                  "Request limit reached"
-              )
-
-              if request_count:
-                  time.sleep(REQUEST_INTERVAL)
-
-              request_count += 1
-
-              try:
-
-                  response = session.get(
-                      request_url,
-                      timeout=30,
-                      allow_redirects=False
-                  )
-
-              except requests.RequestException:
-
-                  network_blocked = True
-                  ac("AC01", False)
-                  raise
-
-              if response.status_code != 200:
-
-                  ac("AC01", False)
-
-                  if (
-                      response.status_code
-                      in (401, 403, 429)
-                      or response.status_code >= 500
-                  ):
-                      network_blocked = True
-
-                  raise RuntimeError(
-                      f"HTTP {response.status_code}"
-                  )
-
-              ac("AC01", True)
-
-              response.encoding = (
-                  response.apparent_encoding
-              )
-
-              html = response.text
-
-              cached = {
-                  "url": request_url,
-                  "html": html,
-                  "sha256": hashlib.sha256(
-                      html.encode("utf-8")
-                  ).hexdigest()
-              }
-
+          def atomic_json(path, value):
               temporary = path.with_suffix(".tmp")
-
               temporary.write_text(
                   json.dumps(
-                      cached,
-                      ensure_ascii=False
+                      value,
+                      ensure_ascii=False,
+                      sort_keys=True
                   ),
                   encoding="utf-8"
               )
-
               temporary.replace(path)
 
-              return (
-                  request_url,
-                  BeautifulSoup(
-                      html,
-                      "html.parser"
-                  )
+          def read_json(path):
+              return json.loads(
+                  path.read_text(encoding="utf-8")
               )
 
-          def get_title(soup):
-
-              return (
-                  compact(soup.title.get_text())
-                  if soup.title else ""
+          def digest(value):
+              text = json.dumps(
+                  value,
+                  ensure_ascii=False,
+                  sort_keys=True
               )
+              return hashlib.sha256(
+                  text.encode("utf-8")
+              ).hexdigest()
 
-          def get_base(url, soup):
+          def cache_path(key):
+              name = hashlib.sha256(
+                  key.encode("utf-8")
+              ).hexdigest()
+              return CACHE / f"{name}.json"
 
-              tag = soup.find("base", href=True)
-
-              base = (
-                  urljoin(url, tag["href"])
-                  if tag else url
-              )
-
-              require(
-                  urlparse(base).hostname == HOST,
-                  "Unexpected base host"
-              )
-
-              return base
-
-          def validate_title(soup):
-
-              title = get_title(soup)
-
-              year_ok = str(YEAR) in title
-
-              team_ok = any(
-                  compact(alias) in title
-                  for alias in ALIASES
-              )
-
-              ac("AC02", year_ok)
-              ac("AC03", team_ok)
-
-              require(
-                  year_ok and team_ok,
-                  f"Unexpected title: {title}"
-              )
-
-          # ========================================
-          # LINEUP COLLECTION
-          # ========================================
-
-          def collect_lineup():
-
-              url, soup = get_page(
-                  BASE_URL,
+          def cache_put(key, value):
+              atomic_json(
+                  cache_path(key),
                   {
-                      "leg": LEAGUE,
-                      "mon": 0,
-                      "stvst": "all",
-                      "tm": TEAM,
-                      "y": YEAR,
+                      "key": key,
+                      "value": value,
+                      "sha256": digest(value)
                   }
               )
 
-              validate_title(soup)
+          def cache_get(key):
+              path = cache_path(key)
 
-              base = get_base(url, soup)
+              if not path.exists():
+                  return None
 
-              games = []
-              seen_games = set()
-              players = set()
-              grouped = defaultdict(Counter)
+              data = read_json(path)
 
-              duplicates = 0
-              duplicate_players = 0
-              missing = 0
-              malformed = 0
-
-              for table in soup.find_all("table"):
-
-                  columns = None
-
-                  for row in table.find_all("tr"):
-
-                      cells = row.find_all(
-                          ["td", "th"],
-                          recursive=False
-                      )
-
-                      values = [
-                          compact(
-                              cell.get_text(
-                                  " ", strip=True
-                              )
-                          )
-                          for cell in cells
-                      ]
-
-                      if not values:
-                          continue
-
-                      if all(
-                          f"{i}番" in values
-                          for i in range(1, 10)
-                      ):
-
-                          columns = {
-                              i: values.index(f"{i}番")
-                              for i in range(1, 10)
-                          }
-
-                          continue
-
-                      if columns is None:
-                          continue
-
-                      if not re.fullmatch(
-                          r"\d{1,2}/\d{1,2}",
-                          values[0]
-                      ):
-                          continue
-
-                      if len(cells) <= max(
-                          columns.values()
-                      ):
-
-                          malformed += 1
-                          continue
-
-                      game_key = tuple(values[:5])
-
-                      if game_key in seen_games:
-                          duplicates += 1
-
-                      seen_games.add(game_key)
-
-                      lineup = []
-                      game_refs = set()
-
-                      for order, index in columns.items():
-
-                          link = cells[index].find("a")
-
-                          if link is None:
-
-                              missing += 1
-                              continue
-
-                          short = compact(
-                              link.get_text()
-                          )
-
-                          href = link.get("href")
-
-                          if not short or not href:
-
-                              missing += 1
-                              continue
-
-                          ref = urljoin(base, href)
-
-                          require(
-                              urlparse(ref).hostname
-                              == HOST,
-                              "Unexpected player host"
-                          )
-
-                          match = re.search(
-                              r"/([fp])/"
-                              r"(\d+)_stat\.htm$",
-                              urlparse(ref).path
-                          )
-
-                          if match:
-
-                              role = match.group(1)
-                              number = match.group(2)
-
-                          else:
-
-                              role = "?"
-                              number = "?"
-
-                          key = (
-                              short,
-                              role,
-                              number,
-                              ref
-                          )
-
-                          if ref in game_refs:
-                              duplicate_players += 1
-
-                          game_refs.add(ref)
-                          players.add(key)
-
-                          grouped[order][key] += 1
-
-                          lineup.append((order, key))
-
-                      games.append(lineup)
-
-              game_count = len(games)
-
-              record_count = sum(
-                  len(game) for game in games
+              require(
+                  data["key"] == key,
+                  "Cache key mismatch"
               )
 
-              observations["games"] = game_count
-              observations["records"] = record_count
-              observations["player_keys"] = len(players)
-
-              ac(
-                  "AC04",
-                  game_count > 0 and malformed == 0
+              require(
+                  data["sha256"]
+                  == digest(data["value"]),
+                  "Cache checksum mismatch"
               )
 
-              ac(
-                  "AC06",
-                  game_count > 0
-                  and record_count == game_count * 9
+              return data["value"]
+
+          def load_checkpoint():
+              if not CHECKPOINT.exists():
+                  return {
+                      "schema_version": 1,
+                      "completed": []
+                  }
+
+              state = read_json(CHECKPOINT)
+
+              require(
+                  state["schema_version"] == 1,
+                  "Checkpoint schema mismatch"
               )
 
-              ac(
-                  "AC07",
-                  game_count > 0
-                  and all(
-                      sum(grouped[i].values())
-                      == game_count
-                      for i in range(1, 10)
-                  )
+              completed = state["completed"]
+
+              require(
+                  len(completed) == len(set(completed)),
+                  "Duplicate checkpoint target"
               )
 
-              ac("AC08", duplicates == 0)
-              ac("AC09", duplicate_players == 0)
-              ac("AC10", missing == 0)
+              require(
+                  set(completed).issubset(TARGETS),
+                  "Unknown checkpoint target"
+              )
 
-              required = [
-                  "AC04", "AC06", "AC07",
-                  "AC08", "AC09", "AC10"
+              return state
+
+          def save_checkpoint(state):
+              atomic_json(CHECKPOINT, state)
+
+          def pending_targets(state):
+              completed = set(state["completed"])
+
+              return [
+                  target for target in TARGETS
+                  if target not in completed
               ]
 
+          def merge_datasets(datasets):
+              merged = {}
+
+              for data in datasets:
+                  target = data["target"]
+
+                  require(
+                      target not in merged,
+                      "Duplicate dataset target"
+                  )
+
+                  merged[target] = data
+
+              return merged
+
+          def run_test(key, function):
+              try:
+                  function()
+                  checks[key] = True
+              except Exception as exc:
+                  checks[key] = False
+                  errors.append({
+                      "id": key,
+                      "type": type(exc).__name__,
+                      "detail": str(exc)
+                  })
+
+          # D01: Target generation
+
+          def test_targets():
+              require(len(YEARS) == 21, "Year count")
+              require(len(TEAMS) == 12, "Team count")
+              require(len(TARGETS) == 252, "Target count")
               require(
-                  all(
-                      checks[key] is True
-                      for key in required
+                  len(set(TARGETS)) == 252,
+                  "Duplicate targets"
+              )
+              observations["targets"] = len(TARGETS)
+
+          # D02: Checkpoint serialization
+
+          def test_checkpoint():
+              state = {
+                  "schema_version": 1,
+                  "completed": TARGETS[:3]
+              }
+
+              save_checkpoint(state)
+
+              require(
+                  load_checkpoint() == state,
+                  "Checkpoint round-trip failed"
+              )
+
+          # D03: Fresh process restoration
+
+          def test_restart():
+              require(
+                  CHECKPOINT.exists(),
+                  "Checkpoint missing"
+              )
+
+              code = (
+                  "import json,sys;"
+                  "from pathlib import Path;"
+                  "p=Path(sys.argv[1]);"
+                  "print(json.dumps("
+                  "json.loads(p.read_text())"
+                  "))"
+              )
+
+              result = subprocess.check_output(
+                  [
+                      sys.executable,
+                      "-c",
+                      code,
+                      str(CHECKPOINT)
+                  ],
+                  text=True
+              )
+
+              restored = json.loads(result)
+
+              require(
+                  restored == load_checkpoint(),
+                  "Fresh process restoration failed"
+              )
+
+          # D04: Skip completed targets
+
+          def test_skip():
+              state = load_checkpoint()
+              pending = pending_targets(state)
+
+              require(
+                  len(state["completed"]) == 3,
+                  "Completed count mismatch"
+              )
+
+              require(
+                  len(pending) == 249,
+                  "Pending count mismatch"
+              )
+
+              require(
+                  not (
+                      set(pending)
+                      & set(state["completed"])
                   ),
-                  "Lineup structural validation failed"
+                  "Completed target not skipped"
               )
 
-              diagnostics["D01"] = True
-              diagnostics["D07"] = True
+              observations["completed"] = 3
+              observations["pending"] = len(pending)
 
-              return games, players, grouped
+          # D05: Request budget and resume
 
-          # ========================================
-          # ROSTER COLLECTION
-          # ========================================
+          def test_budget():
+              limit = 5
+              requests = 0
 
-          def collect_roster():
+              state = {
+                  "schema_version": 1,
+                  "completed": []
+              }
 
-              url, soup = get_page(
-                  BASE_URL,
-                  {
-                      "dk": 1,
-                      "dn": 1,
-                      "fp": 0,
-                      "leg": LEAGUE,
-                      "tm": TEAM,
-                      "y": YEAR,
-                  }
-              )
-
-              validate_title(soup)
-
-              roster = defaultdict(set)
-
-              for table in soup.find_all("table"):
-
-                  columns = None
-
-                  for row in table.find_all("tr"):
-
-                      cells = row.find_all(
-                          ["td", "th"],
-                          recursive=False
-                      )
-
-                      values = [
-                          compact(
-                              cell.get_text(
-                                  " ", strip=True
-                              )
-                          )
-                          for cell in cells
-                      ]
-
-                      if (
-                          "背番" in values
-                          and "名前" in values
-                      ):
-
-                          columns = (
-                              values.index("背番"),
-                              values.index("名前")
-                          )
-
-                          continue
-
-                      if columns is None:
-                          continue
-
-                      if len(values) <= max(columns):
-                          continue
-
-                      number = values[columns[0]]
-                      name = values[columns[1]]
-
-                      if (
-                          re.fullmatch(
-                              r"\d{1,3}", number
-                          )
-                          and name
-                      ):
-
-                          roster[number].add(name)
-
-              require(
-                  bool(roster),
-                  "No roster records"
-              )
-
-              observations["roster_numbers"] = len(roster)
-
-              return roster
-
-          def name_consistent(short, full):
-
-              short = compact(short)
-              full = compact(full)
-
-              if short == full:
-                  return True
-
-              if full.startswith(short):
-                  return True
-
-              if len(short) >= 2:
-
-                  return (
-                      full.startswith(short[:-1])
-                      and short[-1] in full
-                  )
-
-              return False
-
-          def resolve_names(players, roster):
-
-              resolved = {}
-
-              for key in sorted(players):
-
-                  short, role, number, ref = key
-
-                  candidates = [
-                      name
-                      for name in roster.get(
-                          number, set()
-                      )
-                      if name_consistent(short, name)
-                  ]
-
-                  if (
-                      role not in ("f", "p")
-                      or len(candidates) != 1
-                  ):
-
-                      add_error(
-                          "AC11",
-                          short,
-                          "NAME_UNRESOLVED",
-                          f"{role}/{number}"
-                      )
-
-                      continue
-
-                  resolved[key] = candidates[0]
-
-              success = len(resolved) == len(players)
-
-              ac("AC11", success)
-              diagnostics["D02"] = success
-
-              observations["names_resolved"] = (
-                  len(resolved)
-              )
-
-              return resolved
-
-          # ========================================
-          # PERMANENT PLAYER ID
-          # ========================================
-
-          def resolve_npb_id(key, full_name):
-
-              short, role, number, ref = key
-
-              url, soup = get_page(ref)
-
-              title = get_title(soup)
-
-              text = compact(
-                  soup.get_text(" ", strip=True)
-              )
-
-              require(
-                  compact(full_name) in text,
-                  "Player name mismatch"
-              )
-
-              require(
-                  str(YEAR) in title
-                  or f"/{YEAR}/" in url,
-                  "Player year mismatch"
-              )
-
-              base = get_base(url, soup)
-
-              ids = set()
-
-              for link in soup.find_all(
-                  "a", href=True
-              ):
-
-                  href = urljoin(
-                      base, link["href"]
-                  )
-
-                  parsed = urlparse(href)
-
-                  if parsed.hostname not in (
-                      "npb.jp", "www.npb.jp"
-                  ):
-                      continue
-
-                  match = re.fullmatch(
-                      r"/bis/players/(\d+)\.html",
-                      parsed.path
-                  )
-
-                  if match:
-                      ids.add(match.group(1))
-
-              require(
-                  len(ids) == 1,
-                  f"NPB ID count: {len(ids)}"
-              )
-
-              return next(iter(ids))
-
-          def resolve_all_ids(names):
-
-              resolved = {}
-
-              for key, full_name in sorted(
-                  names.items()
-              ):
-
-                  if network_blocked:
+              for target in pending_targets(state):
+                  if requests >= limit:
                       break
 
-                  try:
-
-                      player_id = resolve_npb_id(
-                          key, full_name
-                      )
-
-                      resolved[key] = player_id
-
-                  except Exception as exc:
-
-                      add_error(
-                          "AC12",
-                          full_name,
-                          type(exc).__name__,
-                          str(exc)
-                      )
-
-              observations["ids_resolved"] = len(resolved)
-
-              success = (
-                  len(resolved) == len(names)
-                  and len(names) > 0
-              )
-
-              ac("AC12", success)
-              diagnostics["D03"] = success
-
-              return resolved
-
-          # ========================================
-          # DATABASE GENERATION
-          # ========================================
-
-          def build_database(
-              games, players, grouped,
-              names, ids
-          ):
+                  # Simulated request only.
+                  requests += 1
+                  state["completed"].append(target)
+                  save_checkpoint(state)
 
               require(
-                  len(players) == len(names)
-                  == len(ids),
-                  "Incomplete player resolution"
+                  requests == limit,
+                  "Request budget exceeded"
               )
 
-              master = {}
-
-              for key, player_id in ids.items():
-
-                  name = names[key]
-
-                  if player_id in master:
-
-                      require(
-                          master[player_id]["name"]
-                          == name,
-                          "Player ID collision"
-                      )
-
-                  master[player_id] = {
-                      "name": name
-                  }
-
-              diagnostics["D04"] = True
-
-              observations["master_players"] = len(master)
-
-              for game in games:
-
-                  game_ids = [
-                      ids[key]
-                      for order, key in game
-                  ]
-
-                  if len(set(game_ids)) != 9:
-
-                      ac("AC09", False)
-
-                      raise ValueError(
-                          "Duplicate permanent ID in game"
-                      )
-
-              orders = {}
-
-              for order in range(1, 10):
-
-                  aggregated = Counter()
-
-                  for key, starts in grouped[order].items():
-
-                      aggregated[ids[key]] += starts
-
-                  candidates = [
-                      {
-                          "id": player_id,
-                          "starts": starts
-                      }
-                      for player_id, starts in sorted(
-                          aggregated.items(),
-                          key=lambda item: (
-                              -item[1],
-                              item[0]
-                          )
-                      )
-                  ]
-
-                  require(
-                      sum(
-                          p["starts"]
-                          for p in candidates
-                      ) == len(games),
-                      "Final aggregation mismatch"
-                  )
-
-                  orders[str(order)] = candidates
-
-              dataset = {
-                  "schema_version": 1,
-                  "year": YEAR,
-                  "team": TEAM,
-                  "games": len(games),
-                  "players": master,
-                  "orders": orders
-              }
-
-              path = output / f"{YEAR}_{TEAM}.json"
-
-              path.write_text(
-                  json.dumps(
-                      dataset,
-                      ensure_ascii=False,
-                      separators=(",", ":")
-                  ),
-                  encoding="utf-8"
-              )
-
-              restored = json.loads(
-                  path.read_text(
-                      encoding="utf-8"
-                  )
-              )
-
-              ac("AC15", restored == dataset)
+              restored = load_checkpoint()
+              pending = pending_targets(restored)
 
               require(
-                  checks["AC15"] is True,
-                  "JSON round-trip failed"
+                  len(restored["completed"]) == 5,
+                  "Saved progress mismatch"
               )
-
-              diagnostics["D08"] = True
-
-              observations["json_bytes"] = (
-                  path.stat().st_size
-              )
-
-              observations["combinations"] = len(orders)
-
-              ac(
-                  "AC19",
-                  set(orders) == {
-                      str(i)
-                      for i in range(1, 10)
-                  }
-                  and all(orders.values())
-              )
-
-              return dataset
-
-          # ========================================
-          # REGRESSION TEST
-          # ========================================
-
-          def regression(dataset):
-
-              if YEAR != 2010 or TEAM != "M":
-                  return
-
-              expected = [
-                  1, 7, 2, 4, 4, 10, 13, 12, 16
-              ]
-
-              actual = [
-                  len(dataset["orders"][str(i)])
-                  for i in range(1, 10)
-              ]
-
-              passed = (
-                  dataset["games"] == 144
-                  and len(dataset["players"]) == 30
-                  and actual == expected
-              )
-
-              ac("AC16", passed)
 
               require(
-                  passed,
-                  "2010 M regression failed"
+                  len(pending) == 247,
+                  "Resume target count mismatch"
               )
 
-          # ========================================
-          # CACHE SELF TEST
-          # ========================================
+              require(
+                  pending[0] == TARGETS[5],
+                  "Resume position mismatch"
+              )
+
+              observations["budget"] = limit
+              observations["resume_pending"] = len(pending)
+
+          # D06: Cache reuse
 
           def test_cache():
+              key = "synthetic_player_001"
 
-              url = (
-                  "https://nf3.sakura.ne.jp/"
-                  "__local_cache_test__"
-              )
-
-              path = cache_path(url)
-
-              html = "<html><title>cache</title></html>"
-
-              payload = {
-                  "url": url,
-                  "html": html,
-                  "sha256": hashlib.sha256(
-                      html.encode("utf-8")
-                  ).hexdigest()
+              value = {
+                  "id": "TEST001",
+                  "name": "Synthetic Player"
               }
 
-              path.write_text(
-                  json.dumps(payload),
-                  encoding="utf-8"
+              cache_put(key, value)
+
+              require(
+                  cache_get(key) == value,
+                  "Cache read failed"
               )
 
-              before = request_count
+              require(
+                  cache_get("missing") is None,
+                  "Unexpected cache hit"
+              )
+
+              observations["cache_reuse"] = True
+
+          # D07: Corruption detection
+
+          def test_corruption():
+              key = "synthetic_corrupt"
+
+              cache_put(
+                  key,
+                  {"value": 123}
+              )
+
+              path = cache_path(key)
+              data = read_json(path)
+
+              data["value"] = {"value": 456}
+              atomic_json(path, data)
+
+              detected = False
 
               try:
+                  cache_get(key)
+              except ValueError:
+                  detected = True
 
-                  _, soup = get_page(url)
-
-                  success = (
-                      get_title(soup) == "cache"
-                      and request_count == before
-                  )
-
-                  diagnostics["D05"] = success
-                  diagnostics["D10"] = success
-
-                  require(
-                      success,
-                      "Local cache test failed"
-                  )
-
-              finally:
-
-                  path.unlink(missing_ok=True)
-
-          # ========================================
-          # HANDOFF REPORT
-          # ========================================
-
-          def write_report():
-
-              required_ac = [
-                  "AC02", "AC03", "AC04",
-                  "AC06", "AC07", "AC08",
-                  "AC09", "AC10", "AC11",
-                  "AC12", "AC15", "AC19"
-              ]
-
-              if YEAR == 2010 and TEAM == "M":
-                  required_ac.append("AC16")
-
-              required_d = [
-                  "D01", "D02", "D03", "D04",
-                  "D05", "D07", "D08", "D09",
-                  "D10"
-              ]
-
-              overall = (
-                  not errors
-                  and not any(
-                      value is False
-                      for value in checks.values()
-                  )
-                  and all(
-                      checks[key] is True
-                      for key in required_ac
-                  )
-                  and all(
-                      diagnostics[key] is True
-                      for key in required_d
-                  )
+              require(
+                  detected,
+                  "Corrupt cache accepted"
               )
 
-              report = {
+              path.unlink(missing_ok=True)
+
+          # D08: Dataset merge
+
+          def test_merge():
+              datasets = [
+                  {
+                      "target": target,
+                      "synthetic": True,
+                      "orders": {
+                          str(i): []
+                          for i in range(1, 10)
+                      }
+                  }
+                  for target in TARGETS
+              ]
+
+              merged = merge_datasets(datasets)
+
+              require(
+                  len(merged) == 252,
+                  "Merged target count mismatch"
+              )
+
+              combinations = sum(
+                  len(data["orders"])
+                  for data in merged.values()
+              )
+
+              require(
+                  combinations == 2268,
+                  "Combination count mismatch"
+              )
+
+              path = ROOT / "synthetic_dataset.json"
+
+              atomic_json(path, merged)
+
+              require(
+                  read_json(path) == merged,
+                  "Merged JSON round-trip failed"
+              )
+
+              observations["combinations"] = combinations
+
+          # D09: Duplicate rejection
+
+          def test_duplicate():
+              detected = False
+
+              try:
+                  merge_datasets([
+                      {"target": "2010_M"},
+                      {"target": "2010_M"}
+                  ])
+              except ValueError:
+                  detected = True
+
+              require(
+                  detected,
+                  "Duplicate dataset accepted"
+              )
+
+          # Execute
+
+          tests = [
+              ("D01", test_targets),
+              ("D02", test_checkpoint),
+              ("D03", test_restart),
+              ("D04", test_skip),
+              ("D05", test_budget),
+              ("D06", test_cache),
+              ("D07", test_corruption),
+              ("D08", test_merge),
+              ("D09", test_duplicate)
+          ]
+
+          for key, function in tests:
+              run_test(key, function)
+
+          # D10: Report serialization
+
+          def test_report():
+              path = ROOT / "report_test.json"
+
+              payload = {
                   "version": VERSION,
-                  "target": f"{YEAR}_{TEAM}",
-                  "overall": overall,
-                  "checks": checks,
-                  "diagnostics": diagnostics,
-                  "observations": observations,
-                  "errors": errors,
-                  "requests": request_count,
-                  "cache_hits": cache_hits,
-                  "data_publication": False
+                  "checks": checks.copy(),
+                  "errors": errors.copy()
               }
 
-              path = output / "handoff_report.json"
+              atomic_json(path, payload)
 
-              path.write_text(
-                  json.dumps(
-                      report,
-                      ensure_ascii=False,
-                      indent=2
-                  ),
-                  encoding="utf-8"
+              require(
+                  read_json(path) == payload,
+                  "Report round-trip failed"
               )
 
-              def symbol(value):
+          run_test("D10", test_report)
 
-                  return {
-                      True: "T",
-                      False: "F",
-                      None: "-"
-                  }[value]
+          overall = all(
+              value is True
+              for value in checks.values()
+          )
 
-              lines = [
-                  f"=== HANDOFF v{VERSION} ===",
-                  f"TARGET: {YEAR}_{TEAM}",
-                  f"OVERALL: {symbol(overall)}"
-              ]
+          report = {
+              "version": VERSION,
+              "phase": "6-B-1",
+              "mode": "synthetic",
+              "overall": overall,
+              "checks": checks,
+              "observations": observations,
+              "errors": errors,
+              "external_requests": 0,
+              "data_publication": False
+          }
 
-              for start in range(1, 21, 5):
+          atomic_json(
+              ROOT / "handoff_report.json",
+              report
+          )
 
-                  values = "".join(
-                      symbol(
-                          checks[f"AC{i:02d}"]
-                      )
-                      for i in range(start, start + 5)
-                  )
+          def symbol(value):
+              return {
+                  True: "T",
+                  False: "F",
+                  None: "-"
+              }[value]
 
-                  lines.append(
-                      f"AC{start:02d}-{start+4:02d}: "
-                      f"{values}"
-                  )
+          lines = [
+              f"=== HANDOFF v{VERSION} ===",
+              "PHASE: 6-B-1",
+              "MODE: SYNTHETIC",
+              f"OVERALL: {symbol(overall)}",
+              "D01-10: " + "".join(
+                  symbol(checks[f"D{i:02d}"])
+                  for i in range(1, 11)
+              ),
+              f"TARGETS: {observations.get('targets', '-')}/252",
+              f"COMBINATIONS: {observations.get('combinations', '-')}/2268",
+              f"RESUME_PENDING: {observations.get('resume_pending', '-')}/247",
+              "EXTERNAL_HTTP: 0",
+              f"ERRORS: {len(errors)}"
+          ]
 
+          for error in errors:
               lines.append(
-                  "D01-10: " + "".join(
-                      symbol(
-                          diagnostics[f"D{i:02d}"]
-                      )
-                      for i in range(1, 11)
+                  f"{error['id']}: {error['detail']}"
+              )
+
+          lines.append("=== END ===")
+
+          text = "\n".join(lines)
+
+          print(text)
+
+          summary = os.environ.get(
+              "GITHUB_STEP_SUMMARY"
+          )
+
+          if summary:
+              with open(
+                  summary,
+                  "a",
+                  encoding="utf-8"
+              ) as file:
+                  file.write(
+                      "# NPB Data Pipeline\n\n"
+                      "```text\n"
+                      + text
+                      + "\n```\n"
                   )
-              )
-
-              def obs(key):
-
-                  return observations.get(key, "-")
-
-              lines.extend([
-                  f"GAMES: {obs('games')}",
-                  f"RECORDS: {obs('records')}",
-                  (
-                      f"NAMES: {obs('names_resolved')}"
-                      f"/{obs('player_keys')}"
-                  ),
-                  (
-                      f"IDS: {obs('ids_resolved')}"
-                      f"/{obs('player_keys')}"
-                  ),
-                  f"MASTER: {obs('master_players')}",
-                  f"JSON: {obs('json_bytes')} B",
-                  f"HTTP/CACHE: {request_count}/{cache_hits}",
-                  f"ERRORS: {len(errors)}"
-              ])
-
-              for item in errors[:3]:
-
-                  lines.append(
-                      f'{item["check"]} '
-                      f'{item["target"]}: '
-                      f'{item["code"]}'
-                  )
-
-                  if item["detail"]:
-                      lines.append(item["detail"])
-
-              lines.append("=== END ===")
-
-              text = "\n".join(lines)
-
-              print("\n" + text)
-
-              summary = os.environ.get(
-                  "GITHUB_STEP_SUMMARY"
-              )
-
-              if summary:
-
-                  with open(
-                      summary,
-                      "a",
-                      encoding="utf-8"
-                  ) as file:
-
-                      file.write(
-                          "# NPB Data Pipeline\n\n"
-                          "```text\n"
-                          + text
-                          + "\n```\n"
-                      )
-
-              return overall
-
-          # ========================================
-          # MAIN
-          # ========================================
-
-          try:
-
-              require(
-                  2005 <= YEAR <= 2025,
-                  "Year outside release scope"
-              )
-
-              require(
-                  TEAM in TEAMS,
-                  "Unknown team"
-              )
-
-              LEAGUE, ALIASES = TEAMS[TEAM]
-
-              test_cache()
-
-              games, players, grouped = collect_lineup()
-
-              roster = collect_roster()
-
-              names = resolve_names(
-                  players, roster
-              )
-
-              require(
-                  len(names) == len(players),
-                  "Name resolution incomplete"
-              )
-
-              ids = resolve_all_ids(names)
-
-              require(
-                  len(ids) == len(players),
-                  "Permanent ID resolution incomplete"
-              )
-
-              dataset = build_database(
-                  games,
-                  players,
-                  grouped,
-                  names,
-                  ids
-              )
-
-              regression(dataset)
-
-              diagnostics["D09"] = True
-
-          except Exception as exc:
-
-              add_error(
-                  "MAIN",
-                  f"{YEAR}_{TEAM}",
-                  type(exc).__name__,
-                  str(exc)
-              )
-
-          finally:
-
-              session.close()
-
-              overall = write_report()
 
           if not overall:
-
               raise SystemExit(
-                  "PHASE 6-A: REVIEW REQUIRED"
+                  "PHASE 6-B-1: REVIEW REQUIRED"
               )
 
-          print("PHASE 6-A: PASS")
+          print("PHASE 6-B-1: PASS")
           PY
 
-      - name: Upload diagnostic report
+      - name: Upload handoff report
         if: always()
         uses: actions/upload-artifact@v4
         with:
