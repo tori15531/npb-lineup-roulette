@@ -28,8 +28,17 @@ jobs:
           import re
           import json
           import unicodedata
-          from collections import Counter
+
+          from collections import Counter, defaultdict
+          from urllib.parse import urljoin
+          from pathlib import Path
           from bs4 import BeautifulSoup
+
+          YEAR = 2010
+          TEAM = "M"
+          TEAM_NAME = "千葉ロッテマリーンズ"
+          EXPECTED_GAMES = 144
+          EXPECTED_RECORDS = EXPECTED_GAMES * 9
 
           URL = (
               "https://nf3.sakura.ne.jp/php/"
@@ -40,18 +49,19 @@ jobs:
               "leg": 1,
               "mon": 0,
               "stvst": "all",
-              "tm": "M",
-              "y": 2010,
+              "tm": TEAM,
+              "y": YEAR,
           }
 
           print("=== PHASE 1 ===")
-          print("Target: 2010 Chiba Lotte Marines")
+          print("Target:", YEAR, TEAM_NAME)
 
           response = requests.get(
               URL,
               params=params,
               timeout=30
           )
+
           response.raise_for_status()
           response.encoding = response.apparent_encoding
 
@@ -89,7 +99,9 @@ jobs:
                   )
 
                   values = [
-                      normalize(c.get_text(" ", strip=True))
+                      normalize(
+                          c.get_text(" ", strip=True)
+                      )
                       for c in cells
                   ]
 
@@ -167,12 +179,23 @@ jobs:
               len(g["lineup"]) for g in games
           )
 
-          print("Games:", len(games), "/ 144")
-          print("Records:", records, "/ 1296")
+          print(
+              "Games:",
+              len(games),
+              "/",
+              EXPECTED_GAMES
+          )
+
+          print(
+              "Records:",
+              records,
+              "/",
+              EXPECTED_RECORDS
+          )
 
           passed = (
-              len(games) == 144
-              and records == 1296
+              len(games) == EXPECTED_GAMES
+              and records == EXPECTED_RECORDS
           )
 
           for order in range(1, 10):
@@ -180,10 +203,13 @@ jobs:
 
               print(
                   f"Order {order}: "
-                  f"{total} / 144"
+                  f"{total} / {EXPECTED_GAMES}"
               )
 
-              passed = passed and total == 144
+              passed = (
+                  passed
+                  and total == EXPECTED_GAMES
+              )
 
           print(
               "Validation:",
@@ -196,4 +222,199 @@ jobs:
               )
 
           print("\nPHASE 1 STRUCTURAL CHECK: PASS")
+
+          # ========================================
+          # PHASE 1-B: PLAYER IDENTITY CHECK
+          # ========================================
+
+          name_to_refs = defaultdict(set)
+          ref_to_names = defaultdict(set)
+          grouped = defaultdict(Counter)
+
+          for game in games:
+              for player in game["lineup"]:
+                  name = player["name"]
+                  href = player["source_ref"]
+
+                  if not href:
+                      raise ValueError(
+                          f"Missing reference: {name}"
+                      )
+
+                  ref = urljoin(response.url, href)
+
+                  name_to_refs[name].add(ref)
+                  ref_to_names[ref].add(name)
+
+                  grouped[player["order"]][
+                      (name, ref)
+                  ] += 1
+
+          print("\n=== PLAYER IDENTITY CHECK ===")
+          print("Unique names:", len(name_to_refs))
+          print("Unique references:", len(ref_to_names))
+
+          name_conflicts = {
+              name: sorted(refs)
+              for name, refs in name_to_refs.items()
+              if len(refs) > 1
+          }
+
+          ref_conflicts = {
+              ref: sorted(names)
+              for ref, names in ref_to_names.items()
+              if len(names) > 1
+          }
+
+          print(
+              "Name conflicts:",
+              len(name_conflicts)
+          )
+
+          print(
+              "Reference conflicts:",
+              len(ref_conflicts)
+          )
+
+          print(
+              "Name conflict details:",
+              json.dumps(
+                  name_conflicts,
+                  ensure_ascii=False
+              )
+          )
+
+          print(
+              "Reference conflict details:",
+              json.dumps(
+                  ref_conflicts,
+                  ensure_ascii=False
+              )
+          )
+
+          identity_passed = (
+              not name_conflicts
+              and not ref_conflicts
+          )
+
+          print(
+              "Identity consistency:",
+              "PASS" if identity_passed else "REVIEW REQUIRED"
+          )
+
+          # ========================================
+          # PHASE 1-C: AGGREGATION
+          # ========================================
+
+          result = {
+              "year": YEAR,
+              "team": TEAM,
+              "team_name": TEAM_NAME,
+              "games": len(games),
+              "source_url": response.url,
+              "identity_consistency_passed": identity_passed,
+              "orders": {}
+          }
+
+          candidate_counts = {}
+
+          for order in range(1, 10):
+              candidates = []
+
+              print(f"\n=== ORDER {order} ===")
+
+              sorted_players = sorted(
+                  grouped[order].items(),
+                  key=lambda x: (-x[1], x[0])
+              )
+
+              for (name, ref), starts in sorted_players:
+                  candidates.append({
+                      "name": name,
+                      "source_ref": ref,
+                      "starts": starts
+                  })
+
+                  print(f"{name}: {starts}")
+
+              result["orders"][str(order)] = candidates
+
+              candidate_counts[order] = len(candidates)
+
+              total = sum(
+                  p["starts"]
+                  for p in candidates
+              )
+
+              if total != EXPECTED_GAMES:
+                  raise ValueError(
+                      f"Aggregation mismatch: "
+                      f"order={order}, total={total}"
+                  )
+
+              print("Candidates:", len(candidates))
+              print("Total starts:", total)
+
+          # ========================================
+          # JSON GENERATION
+          # ========================================
+
+          print("\n=== JSON GENERATION ===")
+
+          output = Path("output")
+          output.mkdir(exist_ok=True)
+
+          path = output / f"{YEAR}_{TEAM}.json"
+
+          path.write_text(
+              json.dumps(
+                  result,
+                  ensure_ascii=False,
+                  indent=2
+              ),
+              encoding="utf-8"
+          )
+
+          restored = json.loads(
+              path.read_text(encoding="utf-8")
+          )
+
+          if restored != result:
+              raise ValueError(
+                  "JSON round-trip failed"
+              )
+
+          print("Output file:", path)
+          print("JSON size:", path.stat().st_size)
+          print("JSON round-trip: PASS")
+
+          # ========================================
+          # FINAL SUMMARY
+          # ========================================
+
+          print("\n=== FINAL SUMMARY ===")
+          print("Year:", YEAR)
+          print("Team:", TEAM_NAME)
+          print("Games:", len(games))
+          print("Starting records:", records)
+          print("Unique player names:", len(name_to_refs))
+          print("Unique references:", len(ref_to_names))
+          print("Name conflicts:", len(name_conflicts))
+          print("Reference conflicts:", len(ref_conflicts))
+
+          for order, count in candidate_counts.items():
+              print(
+                  f"Order {order} candidates: {count}"
+              )
+
+          print("Structural validation: PASS")
+          print("Aggregation validation: PASS")
+          print("JSON validation: PASS")
+
+          if not identity_passed:
+              raise SystemExit(
+                  "Player identity review required"
+              )
+
+          print("\nPHASE 1 COMPLETE: PASS")
           PY
